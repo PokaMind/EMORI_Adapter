@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "scenario": "preempt",
+ "label": "new",
+ "mode": "sim",
+ "kind": "scripted",
+ "fast": true,
+ "voiced": false,
+ "untimed": [],
+ "self_check": [],
+ "lang": "en",
+ "wall0": 1794664063.8677528,
+ "commit": "a599c40",
+ "t0": 81011.109
+}

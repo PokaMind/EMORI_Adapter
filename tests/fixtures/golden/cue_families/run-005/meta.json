@@ -1,0 +1,15 @@
+{
+ "schema": 1,
+ "scenario": "cue_families",
+ "label": "new",
+ "mode": "sim",
+ "kind": "scripted",
+ "fast": true,
+ "voiced": true,
+ "untimed": [],
+ "self_check": [],
+ "lang": "en",
+ "wall0": 1794663870.3708444,
+ "commit": "a599c40",
+ "t0": 80817.609
+}

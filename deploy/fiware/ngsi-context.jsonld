@@ -1,0 +1,13 @@
+{
+  "@context": {
+    "Session": "https://pokamind.com/emori/Session",
+    "Person": "https://uri.fiware.org/ns/data-models#Person",
+    "learner": "https://pokamind.com/emori/learner",
+    "engagementLevel": "https://pokamind.com/emori/engagementLevel",
+    "engagementScore": "https://pokamind.com/emori/engagementScore",
+    "attention": "https://pokamind.com/emori/attention",
+    "engagementTrend": "https://pokamind.com/emori/engagementTrend",
+    "dominantStyle": "https://pokamind.com/emori/dominantStyle",
+    "@vocab": "https://uri.etsi.org/ngsi-ld/default-context/"
+  }
+}

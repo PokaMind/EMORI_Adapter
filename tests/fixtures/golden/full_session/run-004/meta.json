@@ -1,0 +1,18 @@
+{
+ "schema": 1,
+ "scenario": "full_session",
+ "label": "new",
+ "mode": "sim",
+ "kind": "scripted",
+ "fast": true,
+ "voiced": true,
+ "untimed": [],
+ "self_check": [
+  "play_recorded_move",
+  "set_gaze"
+ ],
+ "lang": "en",
+ "wall0": 1794663985.1427853,
+ "commit": "a599c40",
+ "t0": 80932.39
+}
