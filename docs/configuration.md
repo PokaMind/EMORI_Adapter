@@ -720,6 +720,11 @@ unchanged, and the tenant must not move: stored data is keyed by it.
 
 Shipped in `.env.example` as `EMORI_FIWARE=0`, `ORION_URL=http://localhost:1026`, `NGSILD_TENANT=pokamind`.
 
+An `https://` `ORION_URL` is the hosted server (`deploy/fiware/hosted/`): every request then
+carries a 120-second assertion signed by the robot's Pokamind token, and the server puts the
+rows in the tenant of the robot's Pokamind company, so `NGSILD_TENANT` does not matter
+there. Over `http://` (a site's own broker) nothing is signed, as before.
+
 ### `QL_NOTIFY_URL`
 
 ```text
@@ -727,6 +732,15 @@ Where Orion notifies QuantumLeap (resolvable from ORION's network, not ours):
 ```
 
 Shipped in `.env.example` as `QL_NOTIFY_URL=http://quantumleap:8668/v2/notify`.
+
+### `EMORI_USAGE_PUBLISH_S`
+
+```text
+How often (seconds) the hostapp sends the add-ons' usage counts -- translations and staff
+questions, per robot per closed hour, no content -- to the broker as ConciergeUsage
+entities. Default 300, minimum 30; 0 stops sending (the counts stay in the local store).
+Nothing is sent while EMORI_FIWARE=0.
+```
 
 ```text
 EMORI_FIWARE=1 is safe to leave on with NO broker present: the hostapp probes

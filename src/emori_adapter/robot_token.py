@@ -66,6 +66,12 @@ DEFAULT_TOKEN_FILE = "secrets/pokamind_robot_token"
 CONTROL_AUDIENCE = "pokamind-robot-control"
 SSO_AUDIENCE = "pokamind-partner-sso"
 CONTROL_ASSERTION_TTL_S = 45
+# The third plane: a robot proving itself to its client's hosted FIWARE ingest (the
+# gateway in deploy/fiware/hosted/), which checks it against the PUBLIC key Pokamind
+# holds for this robot. Pokamind never accepts this audience, and the gateway never
+# accepts the other two, so no assertion carries over between them.
+FIWARE_AUDIENCE = "emori-fiware-ingest"
+FIWARE_ASSERTION_TTL_S = 120
 # The robot mints 600 s; the server enforces a maximum assertion lifetime of 900 s.
 SSO_TTL_S = 600
 SSO_MAX_TTL_S = 900
@@ -221,6 +227,19 @@ class RobotToken:
             "aud": CONTROL_AUDIENCE,
             "iat": issued,
             "exp": issued + CONTROL_ASSERTION_TTL_S,
+            "jti": str(uuid.uuid4()),
+        })
+
+    def fiware_assertion(self, now: Optional[int] = None) -> str:
+        """The FIWARE-ingest bearer assertion: like :meth:`control_assertion`, under
+        ``aud`` = ``emori-fiware-ingest`` and a 120-second life."""
+
+        issued = int(time.time()) if now is None else int(now)
+        return self.sign({
+            "sub": self.robot_id,
+            "aud": FIWARE_AUDIENCE,
+            "iat": issued,
+            "exp": issued + FIWARE_ASSERTION_TTL_S,
             "jti": str(uuid.uuid4()),
         })
 

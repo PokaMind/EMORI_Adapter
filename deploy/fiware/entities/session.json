@@ -14,6 +14,10 @@
     "value": "training"
   },
   "@context": "https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.8.jsonld",
+  "robot": {
+    "type": "Property",
+    "value": "emori-sim"
+  },
   "engagementLevel": {
     "type": "Property",
     "value": 0,

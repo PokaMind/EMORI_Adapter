@@ -94,12 +94,13 @@ from emori_adapter.hostapp.driver import (
     SessionInfo,
     WatchdogTicker,
 )
-from emori_adapter.hostapp.identity import DEFAULT_COURSE_ID, Identity, Roster
+from emori_adapter.hostapp.identity import DEFAULT_COURSE_ID, Identity, Roster, pokamind_robot_id
 from emori_adapter.hostapp.roster_admin import RosterAdmin
 from emori_adapter.hostapp.jwt_sso import build_sso_url, mint_robot_sso_jwt
 from emori_adapter import robot_token as _robot_token
 from emori_adapter.hostapp.lang_state import LangState, normalize_lang, other_lang
 from emori_adapter.hostapp import metrics_store
+from emori_adapter.hostapp import usage as _usage
 from emori_adapter.hostapp.mic_gate import MicGate
 from emori_adapter.hostapp.mic_profile import IDLE_PROFILE, SESSION_PROFILE, MicProfile
 from emori_adapter.hostapp.relay import RelayHub
@@ -877,7 +878,10 @@ def _default_fiware_factory(info: SessionInfo):
                         session_id=metrics_store.deidentify_session_id(info.session_id),
                         person_id=metrics_store.person_code(info.person_id)[0],
                         ql_notify_url=os.environ.get("QL_NOTIFY_URL",
-                                                     "http://quantumleap:8668/v2/notify"))
+                                                     "http://quantumleap:8668/v2/notify"),
+                        # Every row says which robot it came from: the Pokamind id, the
+                        # same one the token carries (identity.pokamind_robot_id).
+                        robot=pokamind_robot_id())
 
 
 def _load_tuning():
@@ -1177,6 +1181,11 @@ def _build_app(overrides: dict | None = None):
     # transition goes through this one object so the gain can never be left where the
     # previous mode wanted it. Best-effort: no wpctl -> the level simply doesn't move.
     mic_profile = ov["mic_profile"] if "mic_profile" in ov else MicProfile()
+    # Add-on usage counts (hostapp/usage.py): kept in this robot's own store always,
+    # published to FIWARE per closed hour only when FIWARE is on.
+    usage_reporter = ov["usage_reporter"] if "usage_reporter" in ov else _usage.UsageReporter(
+        driver.metrics, robot_id=pokamind_robot_id,
+        publisher_factory=_usage.default_publisher if fiware_enabled else None)
 
     def _face_age() -> float | None:
         # A face is only tracked during a training session. In an add-on mode the last one
@@ -1290,6 +1299,7 @@ def _build_app(overrides: dict | None = None):
             session_alive=_training_alive,
             overrides=ov,
             ros=ov.get("ros"),
+            report_usage=usage_reporter.report,
         ))
     except Exception:  # noqa: BLE001 - training must remain available
         log.warning("add-on failed to attach; running without it", exc_info=True)
@@ -1524,6 +1534,7 @@ def _build_app(overrides: dict | None = None):
         """Own every worker in one bounded, restart-safe hostapp lifecycle."""
 
         heartbeat_task = None
+        usage_task = None
         await hub.startup()
         try:
             # Nothing is running yet, so any session row still marked `active`
@@ -1582,8 +1593,19 @@ def _build_app(overrides: dict | None = None):
                         driver.metrics, interval_s=heartbeat_s,
                         session_active=lambda: driver.tracker.active),
                     name="dashboard-heartbeat")
+            usage_s = _usage.publish_interval_s()
+            if usage_s > 0 and fiware_enabled and "usage_reporter" not in ov:
+                usage_task = asyncio.create_task(
+                    _usage.publish_loop(usage_reporter, interval_s=usage_s),
+                    name="usage-publish")
             yield
         finally:
+            if usage_task is not None:
+                usage_task.cancel()
+                try:
+                    await usage_task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
             if heartbeat_task is not None:
                 heartbeat_task.cancel()
                 try:

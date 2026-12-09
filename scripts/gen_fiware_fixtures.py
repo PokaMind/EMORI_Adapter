@@ -7,6 +7,7 @@ what the writers actually produce.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from pathlib import Path
 
@@ -21,13 +22,20 @@ def main() -> None:
     (ROOT / "subscriptions").mkdir(parents=True, exist_ok=True)
 
     person = schema.person_entity("learner_01")
-    session = schema.session_entity("sim-session", "learner_01",
-                                    topic="training", observed_at=SEED_TS)
-    sub = schema.subscription_body("http://quantumleap:8668/v2/notify", "pokamind")
+    session = schema.session_entity("sim-session", "learner_01", topic="training",
+                                    observed_at=SEED_TS, robot="emori-sim")
+    usage = schema.usage_entity("emori-sim", dt.datetime(2026, 1, 1, 9, tzinfo=dt.timezone.utc),
+                                {"translations": 3, "translationSeconds": 540,
+                                 "policyQuestions": 2, "policyAnswered": 2})
+    notify = "http://quantumleap:8668/v2/notify"
+    sub = schema.subscription_body(notify, "pokamind")
+    usage_sub = schema.usage_subscription_body(notify, "pokamind")
 
     for name, payload in (("entities/person.json", person),
                           ("entities/session.json", session),
-                          ("subscriptions/quantumleap-subscription.json", sub)):
+                          ("entities/concierge-usage.json", usage),
+                          ("subscriptions/quantumleap-subscription.json", sub),
+                          ("subscriptions/quantumleap-usage-subscription.json", usage_sub)):
         path = ROOT / name
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         print(f"wrote {path}")

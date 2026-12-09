@@ -27,7 +27,11 @@
       "sessionSummary",
       "avgEngagement",
       "recoveryAttempts",
-      "recoverySuccesses"
+      "recoverySuccesses",
+      "robot",
+      "topic",
+      "sessionType",
+      "learner"
     ],
     "format": "normalized",
     "endpoint": {

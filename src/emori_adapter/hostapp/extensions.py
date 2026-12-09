@@ -76,6 +76,11 @@ class ExtensionContext:
     overrides: Mapping[str, Any]
     # Set when a ROS process hosts the app (its node name and a status publisher); else None.
     ros: Any = None
+    # Count one use of an add-on mode: ``report_usage(kind, seconds)``, where kind is one
+    # of hostapp.usage.KINDS and seconds a duration (0 for a single question). Content-
+    # free by construction, never raises; the hostapp keeps it locally and publishes
+    # per-robot hourly totals to FIWARE. None on a hostapp too old to offer it.
+    report_usage: Optional[Callable[[str, float], None]] = None
 
 
 class HostExtension:

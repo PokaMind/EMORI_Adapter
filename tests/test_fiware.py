@@ -334,3 +334,129 @@ def test_static_fixtures_match_canonical_schema():
             assert session[attr]["value"] == schema.FLOAT_SEED, f"{attr} seeded 0.0 (BIGINT bug)"
     assert session["sessionType"]["value"] == schema.DEFAULT_SESSION_TYPE
     assert set(sub["watchedAttributes"]) == set(schema.WATCHED_ATTRS)
+
+
+# --- per-robot attribution and concierge usage (the per-client usage dashboard) ---
+
+def test_session_carries_the_robot_and_every_row_names_it():
+    rec = _OrionRecorder()
+    c = _client(rec, robot="emori-test-01")
+    c.ensure_session(topic="Check-in")
+    posts = [(p, b) for m, p, b in rec.requests if m == "POST"]
+    session = next(b for p, b in posts if p == "/ngsi-ld/v1/entities/" and b["type"] == "Session")
+    sub = next(b for p, b in posts if "subscriptions" in p)
+    assert session["robot"] == {"type": "Property", "value": "emori-test-01"}
+    # rows are TRIGGERED by the metrics only; the descriptors ride along on each one
+    assert sub["watchedAttributes"] == schema.WATCHED_ATTRS
+    assert set(schema.CONTEXT_ATTRS) <= set(sub["notification"]["attributes"])
+    assert not set(schema.CONTEXT_ATTRS) & set(sub["watchedAttributes"])
+
+
+def test_a_robot_without_an_id_writes_no_empty_robot_attribute():
+    rec = _OrionRecorder()
+    _client(rec).ensure_session()
+    session = next(b for m, p, b in rec.requests
+                   if m == "POST" and p == "/ngsi-ld/v1/entities/" and b["type"] == "Session")
+    assert "robot" not in session
+
+
+def test_usage_entity_is_counts_only_and_keyed_by_robot_hour():
+    import datetime as dt
+
+    start = dt.datetime(2026, 12, 9, 14, tzinfo=dt.timezone.utc)
+    e = schema.usage_entity("emori-test-01", start,
+                            {"translations": 3, "translationSeconds": 412.7,
+                             "policyAnswered": 2, "words": "never", "policyQuestions": -4})
+    assert e["id"] == "urn:ngsi-ld:ConciergeUsage:emori-test-01:20261209T14Z"
+    assert e["type"] == schema.USAGE_TYPE
+    data = {k for k in e if k not in ("id", "type", "@context")}
+    assert data == {"robot", "periodStart", *schema.USAGE_ATTRS}, "only counts and their key"
+    assert e["translations"]["value"] == 3 and e["translationSeconds"]["value"] == 412
+    assert e["policyQuestions"]["value"] == 0, "a negative count is clamped, not stored"
+    assert all(isinstance(e[a]["value"], int) for a in schema.USAGE_ATTRS)
+    assert e["translations"]["observedAt"] == "2026-12-09T15:00:00Z", "stamped at hour END"
+
+
+def test_usage_client_creates_then_updates_the_same_hour():
+    import datetime as dt
+
+    from emori_adapter.fiware import FiwareUsageClient
+
+    seen: list[tuple[str, str]] = []
+    created: set[str] = set()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path))
+        if request.url.path == "/ngsi-ld/v1/subscriptions/":
+            return httpx.Response(200, json=[]) if request.method == "GET" else httpx.Response(201)
+        if request.url.path == "/ngsi-ld/v1/entities/":
+            eid = json.loads(request.content)["id"]
+            if eid in created:
+                return httpx.Response(409)
+            created.add(eid)
+            return httpx.Response(201)
+        return httpx.Response(204)
+
+    c = FiwareUsageClient(orion_url="http://orion:1026", tenant="lab")
+    c._http = httpx.Client(transport=httpx.MockTransport(handler))
+    start = dt.datetime(2026, 12, 9, 14, tzinfo=dt.timezone.utc)
+    assert c.publish("emori-test-01", start, {"translations": 1}) is True
+    assert c.publish("emori-test-01", start, {"translations": 1}) is True  # a retry
+    assert sum(1 for m, p in seen if m == "POST" and p.endswith("/attrs")) == 1
+    assert sum(1 for m, p in seen if m == "POST" and "subscriptions" in p) == 1
+
+
+def test_usage_subscription_watches_the_counts_and_carries_the_key():
+    sub = schema.usage_subscription_body("http://quantumleap:8668/v2/notify", "lab")
+    assert sub["entities"] == [{"type": schema.USAGE_TYPE}]
+    assert sub["watchedAttributes"] == list(schema.USAGE_ATTRS)
+    assert {"robot", "periodStart"} <= set(sub["notification"]["attributes"])
+    assert sub["description"] != schema.subscription_body("x", "lab")["description"]
+
+
+def test_an_https_broker_gets_a_fresh_robot_assertion_a_lan_one_none(monkeypatch):
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    from emori_adapter import fiware, robot_token
+
+    token = robot_token.generate("emori-test-01")
+
+    class _Load:
+        def __init__(self, t):
+            self.token = t
+
+    monkeypatch.setattr(robot_token, "configured", lambda: _Load(token))
+    assert fiware._ingest_auth("http://10.0.0.5:1026") is None
+    auth = fiware._ingest_auth("https://analytics.example.org")
+    assert auth is not None
+    request = next(auth.auth_flow(httpx.Request("POST", "https://analytics.example.org/x")))
+    bearer = request.headers["Authorization"].removeprefix("Bearer ")
+    claims = jwt.decode(bearer, Ed25519PublicKey.from_public_bytes(token.public_key),
+                        algorithms=["EdDSA"], audience=robot_token.FIWARE_AUDIENCE)
+    assert claims["sub"] == "emori-test-01"
+    assert claims["exp"] - claims["iat"] == robot_token.FIWARE_ASSERTION_TTL_S
+    # the FIWARE audience is not the control plane's: neither accepts the other
+    assert robot_token.FIWARE_AUDIENCE not in (robot_token.CONTROL_AUDIENCE,
+                                               robot_token.SSO_AUDIENCE)
+    monkeypatch.setattr(robot_token, "configured", lambda: _Load(None))
+    assert fiware._ingest_auth("https://analytics.example.org") is None
+
+
+def test_a_hosted_https_broker_gets_a_longer_probe(monkeypatch):
+    from emori_adapter import fiware
+
+    seen = []
+
+    class _Answer:
+        status_code = 200
+
+    def fake_get(url, timeout):
+        seen.append((url, timeout))
+        return _Answer()
+
+    monkeypatch.setattr(fiware.httpx, "get", fake_get)
+    assert fiware.broker_reachable("http://orion.local:1026")
+    assert fiware.broker_reachable("https://analytics.example.org/")
+    assert seen == [("http://orion.local:1026/version", 1.0),
+                    ("https://analytics.example.org/version", 3.0)]

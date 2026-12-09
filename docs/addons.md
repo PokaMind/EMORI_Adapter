@@ -36,7 +36,7 @@ here" default. `attach` runs once while the app is built; the others may run on 
 
 | Hook | When it runs | Default |
 |---|---|---|
-| `attach(ctx)` | Once, before any other hook. `ctx` is an `ExtensionContext`: `driver`, `gesture_ticker`, `lang_state`, `mic_claim(bool)` (raise the capture gain while the add-on holds the microphone), `session_alive()` (is a training session really exchanging turns, or only navigated to), `overrides` (the test overrides of `_build_app`) and `ros` (`None` unless the hub hosts the app with its facade nodes) | nothing |
+| `attach(ctx)` | Once, before any other hook. `ctx` is an `ExtensionContext`: `driver`, `gesture_ticker`, `lang_state`, `mic_claim(bool)` (raise the capture gain while the add-on holds the microphone), `session_alive()` (is a training session really exchanging turns, or only navigated to), `report_usage(kind, seconds)` (count one use for the analytics: `translation`, `policy_question` or `policy_answered`; content-free, never raises), `overrides` (the test overrides of `_build_app`) and `ros` (`None` unless the hub hosts the app with its facade nodes) | nothing |
 | `async start()` | Lifespan startup, on the event loop. A failure leaves training available | nothing |
 | `async shutdown()` | Lifespan teardown, before the hostapp's own workers stop | nothing |
 | `on_head_turn(direction)` | A signed head turn (`gestures.GestureDirection`) while no session runs | nothing |

@@ -1,0 +1,37 @@
+{
+  "type": "Subscription",
+  "description": "EMORI QuantumLeap concierge usage historization",
+  "entities": [
+    {
+      "type": "ConciergeUsage"
+    }
+  ],
+  "watchedAttributes": [
+    "translations",
+    "translationSeconds",
+    "policyQuestions",
+    "policyAnswered"
+  ],
+  "notification": {
+    "attributes": [
+      "translations",
+      "translationSeconds",
+      "policyQuestions",
+      "policyAnswered",
+      "robot",
+      "periodStart"
+    ],
+    "format": "normalized",
+    "endpoint": {
+      "uri": "http://quantumleap:8668/v2/notify",
+      "accept": "application/json",
+      "receiverInfo": [
+        {
+          "key": "fiware-service",
+          "value": "pokamind"
+        }
+      ]
+    }
+  },
+  "@context": "https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.8.jsonld"
+}

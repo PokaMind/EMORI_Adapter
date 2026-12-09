@@ -44,6 +44,10 @@ def broker_reachable(orion_url: str, *, timeout: float = 1.0) -> bool:
     factory on the 'fiware-session-start' daemon thread (driver.py).
     """
 
+    if orion_url.lower().startswith("https://"):
+        # A hosted server is across the internet: DNS, TCP and the TLS handshake share the
+        # connect budget. This runs on its own thread, so waiting longer delays nothing.
+        timeout = max(timeout, 3.0)
     try:
         r = httpx.get(f"{orion_url.rstrip('/')}/version", timeout=timeout)
     except httpx.HTTPError:
@@ -96,6 +100,46 @@ def _attr_names(attrs: dict) -> str:
 _ATTR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 
 
+class _RobotAssertionAuth(httpx.Auth):
+    """``Authorization: Bearer <fresh FIWARE assertion>`` on every request.
+
+    A hosted ingest (deploy/fiware/hosted/) admits a robot by this assertion alone: it
+    is signed by the robot's own Pokamind token and checked against the public key
+    Pokamind holds, and the gateway picks the robot's company tenant from Pokamind's
+    record, not from anything the robot says. Minted per request (an Ed25519 signature,
+    microseconds), so a long session never outlives its 120-second assertion.
+    """
+
+    def __init__(self, token) -> None:
+        self._token = token
+
+    def auth_flow(self, request):
+        try:
+            request.headers["Authorization"] = f"Bearer {self._token.fiware_assertion()}"
+        except Exception:  # noqa: BLE001 - unsigned, the gateway answers 401: logged there
+            pass
+        yield request
+
+
+def _ingest_auth(orion_url: str) -> "httpx.Auth | None":
+    """This robot's assertion auth for an HTTPS broker; None for a LAN one.
+
+    Only over HTTPS: a plain-HTTP broker is a lab or LAN stack with no gateway, and an
+    assertion has no business crossing a network in the clear. No robot token (a dev
+    box, the simulator) means no header, exactly as before.
+    """
+
+    if not orion_url.lower().startswith("https://"):
+        return None
+    try:
+        from emori_adapter.robot_token import configured  # noqa: PLC0415
+
+        token = configured().token
+    except Exception:  # noqa: BLE001
+        token = None
+    return _RobotAssertionAuth(token) if token is not None else None
+
+
 class FiwareClient:
     def __init__(
         self,
@@ -107,23 +151,28 @@ class FiwareClient:
         person_name: str = "",
         ql_notify_url: str = "http://quantumleap:8668/v2/notify",
         timeout: float = 5.0,
+        robot: str = "",
     ) -> None:
         self.orion = orion_url.rstrip("/")
         self.tenant = tenant
         self.session_id = session_id
         self.person_id = person_id
         self.person_name = person_name
+        # This robot's Pokamind id, on the Session entity and so on every time-series
+        # row: what a per-robot usage dashboard groups by. "" leaves it off.
+        self.robot = robot
         self.session_urn = schema.session_urn(session_id)
         self.person_urn = schema.person_urn(person_id)
         self.ql_notify_url = ql_notify_url
         self._hdr = {"Content-Type": "application/ld+json", "NGSILD-Tenant": tenant}
-        self._http = httpx.Client(timeout=timeout)
+        self._http = httpx.Client(timeout=timeout, auth=_ingest_auth(self.orion))
         self.enabled = True
 
     # --- setup ---
     def ensure_session(self, topic: str = "") -> None:
         person = schema.person_entity(self.person_id, name=self.person_name)
-        session = schema.session_entity(self.session_id, self.person_id, topic=topic)
+        session = schema.session_entity(self.session_id, self.person_id, topic=topic,
+                                        robot=self.robot)
         for e in (person, session):
             self._create_entity(e)
         self._create_subscription()
@@ -155,36 +204,11 @@ class FiwareClient:
             self.enabled = False
 
     def _subscription_exists(self, sub: dict) -> bool:
-        """True if an equivalent subscription already exists (same description +
-        notification endpoint). Orion-LD always assigns a fresh id on POST, so the
-        409 branch never fires — this lookup is the real idempotency guard."""
-        try:
-            r = self._http.get(f"{self.orion}/ngsi-ld/v1/subscriptions/",
-                               headers={"NGSILD-Tenant": self.tenant})
-            if r.status_code != 200:
-                return False
-            target = sub["notification"]["endpoint"]["uri"]
-            for existing in r.json():
-                if (existing.get("description") == sub.get("description")
-                        and existing.get("notification", {}).get("endpoint", {}).get("uri") == target):
-                    return True
-        except (httpx.HTTPError, ValueError):  # noqa: BLE001
-            pass
-        return False
+        return _subscription_exists(self._http, self.orion, self.tenant, sub)
 
     def _create_subscription(self) -> None:
-        sub = schema.subscription_body(self.ql_notify_url, self.tenant)
-        try:
-            if self._subscription_exists(sub):
-                log.info("QuantumLeap subscription already registered; not duplicating")
-                return
-            r = self._http.post(f"{self.orion}/ngsi-ld/v1/subscriptions/", json=sub, headers=self._hdr)
-            if r.status_code in (201, 204):
-                log.info("QuantumLeap subscription registered")
-            else:
-                log.warning("subscription -> %s (%s)", r.status_code, _problem_shape(r))
-        except httpx.HTTPError as e:  # noqa: BLE001
-            log.warning("Orion unreachable (subscription): %s", e)
+        _ensure_subscription(self._http, self.orion, self.tenant, self._hdr,
+                             schema.subscription_body(self.ql_notify_url, self.tenant))
 
     # --- per-cycle + summary ---
     def push(self, signals) -> None:
@@ -246,6 +270,86 @@ class FiwareClient:
                 log.debug("set attrs -> %s (%s)", r.status_code, _problem_shape(r))
         except httpx.HTTPError as e:  # noqa: BLE001
             log.debug("set attrs failed: %s", e)
+
+    def close(self) -> None:
+        self._http.close()
+
+
+def _subscription_exists(http: httpx.Client, orion: str, tenant: str, sub: dict) -> bool:
+    """True if an equivalent subscription already exists (same description +
+    notification endpoint). Orion-LD always assigns a fresh id on POST, so the
+    409 branch never fires — this lookup is the real idempotency guard."""
+    try:
+        r = http.get(f"{orion}/ngsi-ld/v1/subscriptions/", headers={"NGSILD-Tenant": tenant})
+        if r.status_code != 200:
+            return False
+        target = sub["notification"]["endpoint"]["uri"]
+        for existing in r.json():
+            if (existing.get("description") == sub.get("description")
+                    and existing.get("notification", {}).get("endpoint", {}).get("uri") == target):
+                return True
+    except (httpx.HTTPError, ValueError):  # noqa: BLE001
+        pass
+    return False
+
+
+def _ensure_subscription(http: httpx.Client, orion: str, tenant: str, hdr: dict,
+                         sub: dict) -> bool:
+    """Register ``sub`` unless an equivalent one exists. True when it is in place."""
+    try:
+        if _subscription_exists(http, orion, tenant, sub):
+            log.info("QuantumLeap subscription already registered; not duplicating")
+            return True
+        r = http.post(f"{orion}/ngsi-ld/v1/subscriptions/", json=sub, headers=hdr)
+        if r.status_code in (201, 204):
+            log.info("QuantumLeap subscription registered")
+            return True
+        log.warning("subscription -> %s (%s)", r.status_code, _problem_shape(r))
+    except httpx.HTTPError as e:  # noqa: BLE001
+        log.warning("Orion unreachable (subscription): %s", e)
+    return False
+
+
+class FiwareUsageClient:
+    """Publishes concierge usage COUNTS, one ConciergeUsage entity per robot-hour.
+
+    Best-effort and never raises, like :class:`FiwareClient`. :meth:`publish` answers
+    whether the hour is now in the broker, so the caller (hostapp/usage.py) marks it
+    sent only then and retries it otherwise. An hour sent twice (a retry after a lost
+    answer) updates the same entity with the same totals rather than counting twice.
+    """
+
+    def __init__(self, *, orion_url: str, tenant: str = "pokamind",
+                 ql_notify_url: str = "http://quantumleap:8668/v2/notify",
+                 timeout: float = 5.0) -> None:
+        self.orion = orion_url.rstrip("/")
+        self.tenant = tenant
+        self.ql_notify_url = ql_notify_url
+        self._hdr = {"Content-Type": "application/ld+json", "NGSILD-Tenant": tenant}
+        self._http = httpx.Client(timeout=timeout, auth=_ingest_auth(self.orion))
+        self._subscribed = False
+
+    def publish(self, robot: str, period_start, counts: dict) -> bool:
+        if not self._subscribed:
+            self._subscribed = _ensure_subscription(
+                self._http, self.orion, self.tenant, self._hdr,
+                schema.usage_subscription_body(self.ql_notify_url, self.tenant))
+        entity = schema.usage_entity(robot, period_start, counts)
+        try:
+            r = self._http.post(f"{self.orion}/ngsi-ld/v1/entities/", json=entity,
+                                headers=self._hdr)
+            if r.status_code in (201, 204):
+                return True
+            if r.status_code == 409:
+                attrs = {k: v for k, v in entity.items() if k not in ("id", "type")}
+                r = self._http.post(f"{self.orion}/ngsi-ld/v1/entities/{entity['id']}/attrs",
+                                    json=attrs, headers=self._hdr)
+                if r.status_code == 204:  # 207 = some totals refused: retry the hour
+                    return True
+            log.warning("usage hour -> %s (%s)", r.status_code, _problem_shape(r))
+        except httpx.HTTPError as e:  # noqa: BLE001
+            log.warning("Orion unreachable (usage): %s", e)
+        return False
 
     def close(self) -> None:
         self._http.close()

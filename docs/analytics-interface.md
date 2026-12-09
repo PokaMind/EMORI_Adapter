@@ -33,7 +33,8 @@ attributes once per analysis cycle, append the summary attributes once at the en
 Two properties of that writer matter to a consumer:
 
 * **It is best-effort.** A broker that is down degrades the dashboard and never
-  the session. The hostapp probes `GET $ORION_URL/version` once per session (1 s)
+  the session. The hostapp probes `GET $ORION_URL/version` once per session (1 s; 3 s for an
+  `https://` server)
   and silently becomes a no-op if nothing answers, recording a `fiware_skipped`
   event locally. So "no entity in Orion" means the broker was unreachable, not
   that the session did not happen.
@@ -48,6 +49,28 @@ idempotently by the writer) that notifies `http://quantumleap:8668/v2/notify` on
 every watched attribute. That URL is resolved **on Orion's network**, which is why
 it is a container name and not `localhost`.
 
+### One hosted server for many robots
+
+`deploy/fiware/hosted/` is the same stack behind HTTPS, run once for every robot of
+every client (sized for a 1 GB machine; its README covers the set-up). A robot then
+needs ONE setting, `ORION_URL=https://<server>`; nothing about it is shared with the
+LAN path above:
+
+* **Its credential is its Pokamind robot token.** Over `https://` the writer signs a
+  120-second assertion with the token's key on every request
+  (`audience=emori-fiware-ingest`). The server's gateway checks it against the
+  robot's PUBLIC key from Pokamind and refuses anything a robot does not need to send
+  (only entity creation, attribute appends, and reading subscriptions).
+* **Its company decides its tenant.** The gateway sets `NGSILD-Tenant` from the
+  robot's Pokamind `org`, whatever the robot sent, so a robot cannot write into
+  another company's data. `NGSILD_TENANT` on the robot does not matter there.
+* **The subscriptions are the server's.** `scripts/fiware_hosted.py sync` registers
+  both of them per company; a robot finds them and never registers its own.
+
+Each company gets a Grafana organization with two dashboards, *All robots* and
+*Robot*, and one viewer login. They show figures only: the client's database role
+reads views without the session summary text (`cv_<tenant>`), not the tables.
+
 ## The consumer contract
 
 | Thing | Value |
@@ -57,6 +80,10 @@ it is a container name and not `localhost`.
 | Tenant | `pokamind` — `NGSILD-Tenant` on Orion-LD, **`Fiware-Service` on QuantumLeap** |
 | `@context` | `https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.8.jsonld`, as a `Link` header on GET |
 | Related entity | `learner` → `urn:ngsi-ld:Person:<person-code>` |
+
+Every row also carries, without triggering rows of its own: `robot` (the robot's
+Pokamind id, absent when it has none), `topic` (the module), `sessionType` and
+`learner`.
 
 Per-cycle attributes (one time-series row each, ~one row every 2 s):
 `engagementLevel` (REP-155 int 0-4), `engagementScore`, `attention`, `engagementTrend`,
@@ -75,6 +102,24 @@ zero**, when `recoveryAttempts` is 0: a learner who never disengaged was not
 failed to be recovered. For the same reason both attributes are *absent* rather
 than 0 when the robot could not count them — a fabricated zero in either half
 would drag a fleet-wide KPI down and nobody could tell why.
+
+Concierge use (translation and staff policy questions) is a second entity type,
+`ConciergeUsage`: one entity per robot per UTC hour, written once the hour has
+closed, id `urn:ngsi-ld:ConciergeUsage:<robot>:<yyyymmddThhZ>`, fed to QuantumLeap
+by its own subscription
+(`deploy/fiware/subscriptions/quantumleap-usage-subscription.json`). It holds counts
+and nothing else, no words, languages or people:
+
+| Attribute | Meaning |
+|---|---|
+| `robot`, `periodStart` | which robot, which hour (context; they trigger no row) |
+| `translations` | translation conversations whose connections opened |
+| `translationSeconds` | how long those ran |
+| `policyQuestions` | staff questions Pokamind received |
+| `policyAnswered` | of those, how many had a spoken answer played |
+
+An hour can arrive twice (a retry after a lost answer); the values are the same, so a
+consumer keeps the newest row per entity.
 
 The canonical definitions of all of the above live in
 `src/emori_adapter/fiware_schema.py`; the consumer check duplicates the handful of
@@ -180,5 +225,6 @@ interface's.
 ## See also
 
 * `deploy/fiware/README.md` — running the stack on a non-robot host.
+* `deploy/fiware/hosted/README.md` — the hosted server for many robots and clients.
 * `src/emori_adapter/fiware_schema.py` — the canonical model every writer derives
   from.

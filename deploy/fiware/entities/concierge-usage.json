@@ -1,0 +1,33 @@
+{
+  "id": "urn:ngsi-ld:ConciergeUsage:emori-sim:20260101T09Z",
+  "type": "ConciergeUsage",
+  "robot": {
+    "type": "Property",
+    "value": "emori-sim"
+  },
+  "periodStart": {
+    "type": "Property",
+    "value": "2026-01-01T09:00:00Z"
+  },
+  "@context": "https://uri.etsi.org/ngsi-ld/v1/ngsi-ld-core-context-v1.8.jsonld",
+  "translations": {
+    "type": "Property",
+    "value": 3,
+    "observedAt": "2026-01-01T10:00:00Z"
+  },
+  "translationSeconds": {
+    "type": "Property",
+    "value": 540,
+    "observedAt": "2026-01-01T10:00:00Z"
+  },
+  "policyQuestions": {
+    "type": "Property",
+    "value": 2,
+    "observedAt": "2026-01-01T10:00:00Z"
+  },
+  "policyAnswered": {
+    "type": "Property",
+    "value": 2,
+    "observedAt": "2026-01-01T10:00:00Z"
+  }
+}

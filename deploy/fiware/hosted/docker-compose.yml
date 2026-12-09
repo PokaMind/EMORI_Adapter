@@ -1,0 +1,157 @@
+# EMORI FIWARE, hosted: the analytics stack ONE server runs for every robot of every
+# client, reachable over HTTPS from anywhere and sized for a 1 GB / 1/8-OCPU machine
+# (Oracle's Always Free VM.Standard.E2.1.Micro). See README.md.
+#
+#   robot --HTTPS + its Pokamind-signed assertion--> Caddy :443 --forward_auth--> verifier
+#                                                       |  (the robot's company tenant)
+#                                                       +--> Orion-LD --> QuantumLeap --> TimescaleDB
+#   client --HTTPS--> Caddy :443 --> Grafana (one login per company) ---------------------^
+#
+# Only Caddy publishes ports (80, 443). Orion-LD and Grafana listen on the host's
+# loopback for the admin tool (fiware_admin.py); nothing else leaves the compose network.
+#
+# Bring up (on the host, in /opt/emori-fiware):  docker compose up -d --build
+name: emori-fiware
+
+x-restart: &restart
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  caddy:
+    <<: *restart
+    image: caddy:2.8-alpine
+    container_name: emori-caddy
+    depends_on: [verifier, orion, grafana]
+    ports: ["80:80", "443:443"]
+    environment:
+      - FIWARE_HOST=${FIWARE_HOST:?set FIWARE_HOST in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  verifier:
+    <<: *restart
+    build: ./verifier
+    image: emori/fiware-verifier:local
+    container_name: emori-verifier
+    environment:
+      - ROBOTS_FILE=/state/robots.json
+    volumes:
+      - ./state:/state:ro
+
+  mongo-db:
+    <<: *restart
+    image: mongo:4.4
+    container_name: emori-mongo
+    # Orion's current-state store; a small cache keeps it inside a 1 GB machine.
+    command: --wiredTigerCacheSizeGB 0.25
+    volumes: ["mongo-data:/data/db"]
+    healthcheck:
+      test: ["CMD", "mongo", "--quiet", "--eval", "db.runCommand('ping').ok"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+
+  orion:
+    <<: *restart
+    image: quay.io/fiware/orion-ld:1.12.0
+    container_name: emori-orion
+    depends_on: [mongo-db]
+    ports: ["127.0.0.1:1026:1026"]
+    command: -dbhost mongo-db -logLevel WARN -forwarding -experimental
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:1026/version || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+
+  timescale:
+    <<: *restart
+    image: timescale/timescaledb-ha:pg14-latest
+    container_name: emori-timescale
+    command:
+      - postgres
+      - -c
+      - shared_buffers=48MB
+      - -c
+      - effective_cache_size=256MB
+      - -c
+      - work_mem=2MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=40
+      - -c
+      - timescaledb.max_background_workers=2
+      - -c
+      - timescaledb.telemetry_level=off
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      - POSTGRES_DB=quantumleap
+    volumes: ["ts-data:/home/postgres/pgdata/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 30s
+      timeout: 5s
+      retries: 6
+
+  quantumleap:
+    <<: *restart
+    image: orchestracities/quantumleap:1.0.0  # pinned: :latest broke reproducibility
+    container_name: emori-quantumleap
+    depends_on:
+      timescale:
+        condition: service_healthy
+    environment:
+      - QL_DEFAULT_DB=timescale
+      - POSTGRES_HOST=timescale
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB_NAME=quantumleap
+      - POSTGRES_DB_USER=postgres
+      - POSTGRES_DB_PASS=${POSTGRES_PASSWORD}
+      - POSTGRES_USE_SSL=False
+      - USE_GEOCODING=False
+      - LOGLEVEL=WARNING
+      # One worker, a few threads: the write rate is ~0.5 rows/s per robot in session.
+      - WORKERS=1
+      - THREADS=4
+
+  grafana:
+    <<: *restart
+    image: grafana/grafana:11.2.0
+    container_name: emori-grafana
+    depends_on: [timescale]
+    ports: ["127.0.0.1:3000:3000"]
+    environment:
+      - GF_SERVER_ROOT_URL=https://${FIWARE_HOST}/
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD in .env}
+      - GF_SECURITY_COOKIE_SECURE=true
+      - GF_SECURITY_DISABLE_GRAVATAR=true
+      # No anonymous viewing, no self sign-up, no org a user did not get from us:
+      # each client company sees only its own Grafana organization.
+      - GF_AUTH_ANONYMOUS_ENABLED=false
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_USERS_ALLOW_ORG_CREATE=false
+      - GF_USERS_AUTO_ASSIGN_ORG=false
+      - GF_USERS_VIEWERS_CAN_EDIT=false
+      - GF_EXPLORE_ENABLED=false
+      - GF_ANALYTICS_REPORTING_ENABLED=false
+      - GF_ANALYTICS_CHECK_FOR_UPDATES=false
+      - GF_NEWS_NEWS_FEED_ENABLED=false
+      - EMORI_PG_PASSWORD=${POSTGRES_PASSWORD}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+
+volumes:
+  caddy-data: {}
+  caddy-config: {}
+  mongo-data: {}
+  ts-data: {}
+  grafana-data: {}

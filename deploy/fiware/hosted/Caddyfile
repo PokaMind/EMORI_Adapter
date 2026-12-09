@@ -1,0 +1,31 @@
+# One HTTPS site for robots and clients alike. Caddy gets and renews the certificate
+# itself (Let's Encrypt), for FIWARE_HOST: a DNS name pointing at this machine, or
+# <ip-with-dashes>.sslip.io until one exists. No account email: Let's Encrypt needs none
+# (add a global `{ email you@example.org }` block for expiry notices; Caddy renews itself).
+
+{$FIWARE_HOST} {
+	encode gzip
+
+	# The robots' once-per-session liveness probe (fiware.broker_reachable).
+	handle /version {
+		reverse_proxy orion:1026
+	}
+
+	# Robot ingest. The verifier admits a request only with a fresh assertion signed by
+	# an ACTIVE robot's Pokamind token and only on the three calls the writer makes,
+	# and answers with that robot's company tenant, which REPLACES whatever tenant the
+	# request named: a robot cannot write into another company's data.
+	handle /ngsi-ld/* {
+		forward_auth verifier:9000 {
+			uri /verify
+			copy_headers X-Emori-Tenant>NGSILD-Tenant
+		}
+		request_header -Authorization
+		reverse_proxy orion:1026
+	}
+
+	# Everything else is Grafana: a client company's login sees its own robots only.
+	handle {
+		reverse_proxy grafana:3000
+	}
+}
