@@ -668,3 +668,21 @@ def test_warm_prerenders_the_kiosk_menu_in_each_language(monkeypatch, tmp_path):
     assert sorted(eng._tts.calls) == sorted([
         ("Menu ca.", "ca"), ("Say one.", "ca"), ("Sorry.", "ca"),
         ("Menu en.", "en"), ("Say one.", "en"), ("Sorry.", "en")])
+
+
+def test_menu_lines_include_the_cover_line_of_every_topic_on_the_menu(monkeypatch):
+    """The "Starting <topic>. Give me a moment ..." line is spoken while the session page
+    loads -- the robot's busiest moment. Measured 2026-12-10: synthesized fresh there, it
+    timed out after 15 s and the visitor heard nothing. Warm-up must render it for every
+    topic the menu offers, word for word what the session page will ask for."""
+    from emori_adapter.hostapp import pages, server, speech_api
+    from emori_adapter.hostapp.voice_topics import VoiceMenu
+
+    menu = VoiceMenu.default_menu()
+    monkeypatch.setattr(server, "_load_menu", lambda lang: menu)
+    lines = speech_api.menu_lines("en")
+
+    assert menu.options, "the default menu offers topics"
+    for opt in menu.options.values():
+        assert pages.start_cover_line("en", opt.name) in lines
+    assert lines[0] == menu.prompt

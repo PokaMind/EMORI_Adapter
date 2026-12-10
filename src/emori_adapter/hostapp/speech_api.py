@@ -491,19 +491,26 @@ def warm(tts, stt, langs, *, session_active=None) -> list[str]:
 
 
 def menu_lines(lang: str) -> list[str]:
-    """What the kiosk landing page says in ``lang``: its topic menu and its fixed lines.
+    """What the kiosk says in ``lang`` before a session: its topic menu, its fixed lines,
+    and the line that covers each topic's session while it loads.
 
     The menu the server serves (server._load_menu, read when it is needed, so a test that
     never warms a real engine never imports the server). Empty when it cannot be read.
+    The covering line ("Starting <topic>. Give me a moment ...") is spoken while the
+    robot is busiest -- the session page and its speech models are loading -- and a
+    fresh synthesis there was measured at over 15 s on the robot (2026-12-10: the line
+    timed out and the visitor heard nothing). Rendered here, it answers from the cache.
     """
 
     try:
         from emori_adapter.hostapp import pages, server  # noqa: PLC0415
 
         strings = pages.UI_STRINGS.get(lang) or {}
-        lines = [server._load_menu(lang).prompt]
+        menu = server._load_menu(lang)
+        lines = [menu.prompt]
         lines += [strings.get(k) for k in ("welcome", "didnt_catch", "menu_giving_up",
                                            "session_over")]
+        lines += [pages.start_cover_line(lang, opt.name) for opt in menu.options.values()]
     except Exception:  # noqa: BLE001 - a warm-up must never cost the boot
         return []
     return [line for line in lines if isinstance(line, str) and line.strip()]
