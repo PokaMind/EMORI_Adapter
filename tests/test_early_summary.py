@@ -511,6 +511,53 @@ def test_the_grace_is_keyed_on_whether_the_frame_acknowledged():
     assert quiet_session._end_overdue(t0 + 12, t0)
 
 
+class _AckOnEnter:
+    """driver._lock, with an end acknowledgement landing just before the ticker gets it."""
+
+    def __init__(self, inner, driver):
+        self.inner, self.driver, self.armed = inner, driver, True
+
+    def __enter__(self):
+        self.inner.acquire()
+        if self.armed:
+            self.armed = False
+            self.driver.end_acked_at = drv.time.monotonic()
+        return self
+
+    def __exit__(self, *exc):
+        self.inner.release()
+        return False
+
+
+def _one_tick(ticker):
+    waits = iter([False, True])
+    ticker._stop = SimpleNamespace(wait=lambda _s: next(waits))
+    ticker._run()
+
+
+@pytest.mark.parametrize("ack_lands", [False, True])
+def test_the_local_fallback_is_decided_again_under_the_lock(ack_lands):
+    d, _ = _driver(early=True)
+    ticker = drv.WatchdogTicker(d, tick_s=10.0, end_grace_s=12.0, end_grace_talked_s=150.0)
+    try:
+        d.on_utterance(d.stamp({"type": "pokamind_ai_utterance", "seq": 1, "text": "Hi."}))
+        requested = drv.time.monotonic() - 20.0      # unacknowledged and 20 s quiet: overdue
+        d.end_requested_at = requested
+        if ack_lands:
+            d._lock = _AckOnEnter(d._lock, d)
+        _one_tick(ticker)
+        if ack_lands:
+            # The frame said 'received' first: it is finalizing, on the long grace now.
+            assert d.tracker.active is True
+            assert d.end_requested_at == requested
+            assert d.counters["end_local_fallback"] == 0
+        else:
+            assert d.tracker.active is False
+            assert d.counters["end_local_fallback"] == 1
+    finally:
+        _stop(d)
+
+
 def test_the_frame_clock_only_runs_with_the_flag():
     d, _ = _driver(early=False)
     try:

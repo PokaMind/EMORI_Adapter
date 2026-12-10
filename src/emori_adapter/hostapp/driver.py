@@ -3157,7 +3157,13 @@ class WatchdogTicker:
                            and now - end_requested_at >= grace)
             if overdue:
                 with self.driver._lock:
-                    if self.driver.tracker.active:
+                    # EMORI_EARLY_SUMMARY: decided again under the lock, because an
+                    # acknowledgement that landed since the check above (on_end_progress
+                    # takes this lock) moves the end onto the long grace, and the page is
+                    # already saying goodbye to a frame that is finalizing.
+                    still = (not getattr(self.driver, "early_summary", False)
+                             or self._end_overdue(now, end_requested_at))
+                    if self.driver.tracker.active and still:
                         self.driver.counters["end_local_fallback"] += 1
                         # The pending walk-away/absence reason wins inside
                         # _finalize_locked; this names the ending only when the
@@ -3166,6 +3172,9 @@ class WatchdogTicker:
                             results=None,
                             end_reason=("gesture_end" if self.driver._gesture_end_wanted
                                         else "end_local_fallback"))
+                if not still:
+                    # Not overdue after all: the end stays pending on its new grace.
+                    continue
                 # Outside the driver lock, as the finalize's own comment requires.
                 self.driver.push_deferred_flags()
                 self.driver.end_requested_at = None
