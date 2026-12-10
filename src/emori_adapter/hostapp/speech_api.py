@@ -622,7 +622,7 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
     start_warmup(tts, stt, session_active=warm_busy if warm_busy is not None else session_active)
 
     @app.get("/api/tts")
-    async def api_tts(text: str = "", lang: str = "en", cache_only: str = ""):
+    async def api_tts(request: Request, text: str = "", lang: str = "en"):
         # HARD interlock, not a convention: during a live roleplay session the only voice
         # allowed out of the robot is the session's own TTS. Every on-robot line
         # (menus, greetings, completion feedback) happens strictly BEFORE session start or
@@ -634,7 +634,9 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
                                 status_code=409)
         if tts is None or not text.strip():
             return JSONResponse({"error": "tts unavailable"}, status_code=503)
-        if cache_only_reads and cache_only == "1":
+        # Read from the query string, not declared as a parameter: with EMORI_EARLY_SUMMARY
+        # off the route, its OpenAPI schema included, is exactly what it was.
+        if cache_only_reads and request.query_params.get("cache_only", "") == "1":
             # Pre-rendered or nothing, and say so at once: the page then speaks a line it
             # knows is cached instead of waiting out a synthesis that cannot finish in
             # time (EMORI_EARLY_SUMMARY's ending). An engine that cannot tell is a miss.

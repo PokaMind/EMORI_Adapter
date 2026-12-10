@@ -332,6 +332,22 @@ def test_without_the_flag_cache_only_is_ignored(tmp_path):
     assert eng.calls == [("Hi.", "en")]
 
 
+@pytest.mark.parametrize("reads", [False, True])
+def test_the_tts_route_schema_is_the_old_one_whatever_the_flag(tmp_path, reads):
+    """/openapi.json lists /api/tts with text and lang only: cache_only is read from the
+    query string, and only with the flag on, so the flag off serves the old schema."""
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    from emori_adapter.hostapp import speech_api
+
+    app = FastAPI()
+    speech_api.mount(app, tts=_CountingPiper(tmp_path), stt=None, cache_only_reads=reads)
+    schema = TestClient(app).get("/openapi.json").json()
+    params = schema["paths"]["/api/tts"]["get"]["parameters"]
+    assert [p["name"] for p in params] == ["text", "lang"]
+
+
 # --- the driver: end received --------------------------------------------------------
 
 
