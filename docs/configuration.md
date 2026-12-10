@@ -365,6 +365,21 @@ contact. 0 = the old attentive breath while listening.
 
 Shipped in `.env.example` as `EMORI_LISTEN_STILL=1`.
 
+### `EMORI_START_ATTENTIVE_IDLE`
+
+```text
+While a session is open but no AI sentence has arrived yet (the Pokamind frame is still
+loading behind the covering line), the idle tick performs the attentive breath -- head on
+the person, 1-2 degrees of pitch, antennas perked -- instead of the 18-degree look_around.
+Measured on a robot: 7-10 s of dead air between the end of the covering line and the first
+roleplay word, with look_around as the only motion, which read as a robot that had lost
+interest. Once the AI has spoken, and between sessions, the idle tick is unchanged; a turn
+that is armed or open still follows EMORI_LISTEN_STILL. Nothing about the covering line
+changes. Default 0 (off). Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_START_ATTENTIVE_IDLE=0` (commented out: the code default applies).
+
 ### `EMORI_MENU_GRAMMAR`
 
 ```text

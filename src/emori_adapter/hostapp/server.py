@@ -1259,6 +1259,7 @@ def _build_app(overrides: dict | None = None):
                 gesture_ticker.head_reserved_for_sensing if gesture_ticker is not None else None
             ),
             still_while_listening=os.environ.get("EMORI_LISTEN_STILL", "1") != "0",
+            attentive_while_starting=os.environ.get("EMORI_START_ATTENTIVE_IDLE", "0") == "1",
         )
         if ov.get("idle", True) and idle_after > 0
         else None
