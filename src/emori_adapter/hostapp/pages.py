@@ -1368,6 +1368,41 @@ def with_edits(template: str, edits) -> str:
     return template
 
 
+# How long a page waits, at most, for the scan chime before it navigates. The chime is
+# under 300 ms (scripts/build_badge_chime.py); the rest is the WAV's own load.
+SCAN_ACK_HOLD_MS = 400
+
+# EMORI_SCAN_ACK, both badge pages. A claimed badge is acknowledged at once: a short
+# content-free chime (static/badge-ok.wav) and a small nod (POST /api/gesture/ack, which
+# nods only for a claim the server accepted a moment ago). Only ever after a 202 -- a
+# refused badge keeps qrReject's own cue and gets neither. Navigating destroys this
+# document and a chime still playing with it, so the navigation waits for the chime,
+# never longer than SCAN_ACK_HOLD_MS after the claim.
+_SCAN_ACK_JS = """// A claimed badge: a chime and a nod at once, so the person knows it was read.
+let scanAckAudio=null, scanAckAt=0;
+function scanAck(){ scanAckAt=Date.now();
+  try{ const a=new Audio('/static/badge-ok.wav'); scanAckAudio=a;
+    a.onended=a.onerror=()=>{ if(scanAckAudio===a) scanAckAudio=null; };
+    a.play().catch(()=>{ if(scanAckAudio===a) scanAckAudio=null; }); }catch(e){ scanAckAudio=null; }
+  try{ fetch('/api/gesture/ack',{method:'POST'}).catch(()=>{}); }catch(e){} }
+// Leaving the page cuts a chime still playing: let it finish, but never wait past the hold.
+function scanAckThen(go){
+  const left=scanAckAudio?Math.max(0,__HOLD__-(Date.now()-scanAckAt)):0;
+  if(left>0) setTimeout(go,left); else go(); }
+""".replace("__HOLD__", str(SCAN_ACK_HOLD_MS))
+
+_SCAN_ACK_SCANNER_EDITS = (
+    ("let qrAcc=null;", _SCAN_ACK_JS + "let qrAcc=null;"),
+    ("if(r.status===202) return true;", "if(r.status===202){ scanAck(); return true; }"),
+)
+_SCAN_ACK_KIOSK_EDITS = _SCAN_ACK_SCANNER_EDITS + (
+    ("location.href=started.session_url; }",
+     "scanAckThen(()=>{ location.href=started.session_url; }); }"),
+)
+_SCAN_ACK_IDENTIFY_EDITS = _SCAN_ACK_SCANNER_EDITS + (
+    ("location.href=d.session_url; }", "scanAckThen(()=>{ location.href=d.session_url; }); }"),
+)
+
 # EMORI_LANG_EPOCH, the kiosk landing only. The page says which language it was rendered
 # in, so the server can hold back a language reload queued before this page existed (it
 # is already in the new language; reloading it mid-scan lost a badge that had just been
@@ -1381,11 +1416,21 @@ _LANG_EPOCH_EDITS = (
 )
 
 
-def kiosk_landing_template(*, lang_epoch: bool = False) -> str:
+def kiosk_landing_template(*, scan_ack: bool = False, lang_epoch: bool = False) -> str:
     """VOICE_HTML with the badge-page flags that are on; VOICE_HTML itself with none."""
 
     edits: tuple = ()
+    if scan_ack:
+        edits += _SCAN_ACK_KIOSK_EDITS
     if lang_epoch:
         edits += _LANG_EPOCH_EDITS
     return with_edits(VOICE_HTML, edits) if edits else VOICE_HTML
 
+
+def identify_template(*, scan_ack: bool = False) -> str:
+    """IDENTIFY_HTML with the badge-page flags that are on; IDENTIFY_HTML itself with none."""
+
+    edits: tuple = ()
+    if scan_ack:
+        edits += _SCAN_ACK_IDENTIFY_EDITS
+    return with_edits(IDENTIFY_HTML, edits) if edits else IDENTIFY_HTML

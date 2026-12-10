@@ -239,6 +239,31 @@ def _decoded_qr_payload(value: object) -> str | None:
     return value
 
 
+class _ScanAck:
+    """EMORI_SCAN_ACK: one acknowledging nod per badge claim the server accepted.
+
+    ``/api/badge/claim`` arms it on a 202 and ``/api/gesture/ack`` takes it, so the nod
+    follows a real accepted claim, once, within ``window_s`` -- never a refused badge, and
+    never a request nobody's badge asked for.
+    """
+
+    def __init__(self, window_s: float = 5.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._window_s = window_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._armed_at: float | None = None
+
+    def arm(self) -> None:
+        with self._lock:
+            self._armed_at = self._clock()
+
+    def take(self) -> bool:
+        with self._lock:
+            armed, self._armed_at = self._armed_at, None
+            return armed is not None and self._clock() - armed <= self._window_s
+
+
 class _QrPriorityHandoff:
     """Pair a short-lived QR preemption with its later identity navigation.
 
@@ -1479,10 +1504,13 @@ def _build_app(overrides: dict | None = None):
         if "scan_greeting" in ov
         else os.environ.get("EMORI_SCAN_GREETING", "0") == "1"
     )
-    # A badge-page change being proven on test robots, off by default
-    # (docs/configuration.md). Off, the landing page and the language reload are exactly
-    # what they were.
+    # Badge-page changes being proven on test robots, each off by default
+    # (docs/configuration.md). With both off the badge pages and the language reload are
+    # exactly what they were, and the two routes the scan acknowledgement adds do not
+    # exist.
+    scan_ack_on = os.environ.get("EMORI_SCAN_ACK", "0") == "1"
     lang_epoch_on = os.environ.get("EMORI_LANG_EPOCH", "0") == "1"
+    scan_ack = _ScanAck()
 
     # Sessions minted via SSO but whose /session page hasn't loaded yet.
     pending: dict[str, SessionInfo] = {}
@@ -2066,12 +2094,41 @@ def _build_app(overrides: dict | None = None):
             return _unregistered_badge_response("badge/claim")
         result = await asyncio.to_thread(qr_handoff.reserve, value)
         if result == "accepted":
+            if scan_ack_on:
+                scan_ack.arm()
             return JSONResponse({"accepted": True}, status_code=202)
         if result == "already_claimed":
             _qr_refused("badge/claim", "qr_already_claimed (this card already started one)")
             return JSONResponse({"error_code": "qr_already_claimed"}, status_code=409)
         _qr_refused("badge/claim", "training_unavailable (the handover was refused)")
         return JSONResponse({"error_code": "training_unavailable"}, status_code=409)
+
+    if scan_ack_on:
+        @app.post("/api/gesture/ack")
+        def gesture_ack():
+            """The small nod that tells the person holding a badge it was read.
+
+            Only for a claim this server accepted a moment ago (``_ScanAck``), never while
+            a session is live, and dropped rather than queued when the robot is already
+            moving (``drop_if_busy``): it is an acknowledgement, never worth waiting for.
+            """
+
+            if not scan_ack.take():
+                return JSONResponse({"error_code": "no_claim"}, status_code=409)
+            if getattr(getattr(driver, "tracker", None), "active", False):
+                return {"ok": True, "moved": False}
+            moved = driver.submit_legacy_motion(
+                R.nod(depth_deg=8.0, duration=0.25, reason="badge scan ack"),
+                drop_if_busy=True)
+            return {"ok": True, "moved": bool(moved)}
+
+        @app.get("/static/badge-ok.wav")
+        def badge_ok_wav():
+            # Content-free and generated in this repository (scripts/build_badge_chime.py).
+            path = os.path.join(_STATIC_DIR, "badge-ok.wav")
+            if os.path.exists(path):
+                return FileResponse(path, media_type="audio/wav")
+            return JSONResponse({"error_code": "cue_unavailable"}, status_code=404)
 
     @app.get("/api/badge-cue")
     def badge_cue():
@@ -2406,7 +2463,9 @@ def _build_app(overrides: dict | None = None):
             return base
 
     voice_template = _badge_template(pages.kiosk_landing_template, pages.VOICE_HTML,
-                                     lang_epoch=lang_epoch_on)
+                                     scan_ack=scan_ack_on, lang_epoch=lang_epoch_on)
+    identify_template = _badge_template(pages.identify_template, pages.IDENTIFY_HTML,
+                                        scan_ack=scan_ack_on)
 
     @app.get("/", response_class=HTMLResponse)
     def voice_page():  # kiosk landing = verbal topic selection (screenless, no picker)
@@ -2433,7 +2492,7 @@ def _build_app(overrides: dict | None = None):
 
     @app.get("/identify", response_class=HTMLResponse)
     def identify_page():  # QR staff-badge identity (optional; topic is chosen verbally on /)
-        return _page(pages.IDENTIFY_HTML)
+        return _page(identify_template)
 
     @app.get("/manual", response_class=HTMLResponse)
     def manual():  # typed launcher (dev / fallback)
