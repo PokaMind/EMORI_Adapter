@@ -259,12 +259,37 @@ def _decode_qr_grey(jpeg: bytes) -> tuple[str, int]:
 
         image = Image.open(io.BytesIO(jpeg))
         image.draft("L", image.size)
-        results = zxingcpp.read_barcodes(image.convert("L"),
-                                         formats=zxingcpp.BarcodeFormat.QRCode)
+        grey = image.convert("L")
+        # A zxing-cpp that ever renamed the format still reads, from greyscale and every
+        # format, instead of failing every upload into the except below.
+        qr_only = _zxing_qr_format(zxingcpp)
+        results = (zxingcpp.read_barcodes(grey, formats=qr_only) if qr_only is not None
+                   else zxingcpp.read_barcodes(grey))
         text = str(results[0].text) if results else ""
     except Exception:  # noqa: BLE001 - a decode failure must never break the upload
         text = ""
     return text, round((time.perf_counter() - started) * 1000)
+
+
+def _zxing_qr_format(zxingcpp) -> object | None:
+    """zxing-cpp's QR-only format, or ``None`` if this version has no such name."""
+
+    return getattr(getattr(zxingcpp, "BarcodeFormat", None), "QRCode", None)
+
+
+def _zxing_ready() -> bool:
+    """EMORI_QR_FAST: the hub's zxing-cpp reader (and Pillow) can be imported.
+
+    Asked once, when the app is built and only with the flag on, to decide whether the
+    landing page may leave inverted codes to the hub (pages._QR_FAST_DONT_INVERT_EDITS).
+    """
+
+    try:
+        import zxingcpp
+        from PIL import Image  # noqa: F401 - the decode needs it as much as zxing-cpp
+    except Exception:  # noqa: BLE001 - absent or broken is the same answer
+        return False
+    return callable(getattr(zxingcpp, "read_barcodes", None))
 
 
 class _ScanAck:
@@ -2505,9 +2530,13 @@ def _build_app(overrides: dict | None = None):
                         exc_info=True)
             return base
 
+    zxing_ready = qr_fast_on and _zxing_ready()
+    if qr_fast_on and not zxing_ready:
+        log.warning("EMORI_QR_FAST: zxing-cpp or Pillow is missing, so the hub reads no"
+                    " uploaded frame; the landing page keeps reading inverted codes itself")
     voice_template = _badge_template(pages.kiosk_landing_template, pages.VOICE_HTML,
                                      qr_fast=qr_fast_on, scan_ack=scan_ack_on,
-                                     lang_epoch=lang_epoch_on)
+                                     lang_epoch=lang_epoch_on, zxing=zxing_ready)
     identify_template = _badge_template(pages.identify_template, pages.IDENTIFY_HTML,
                                         qr_fast=qr_fast_on, scan_ack=scan_ack_on)
 

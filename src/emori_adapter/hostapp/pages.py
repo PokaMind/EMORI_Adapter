@@ -1390,9 +1390,10 @@ _QR_FAST_SCANNER_EDITS = (
 #   QRCFG.zxquiet (10 s), uploads fall back to one every QRCFG.zxidle (1 s). Any change
 #   brings the fast cadence straight back. Whole frame, not the crop, so a badge held up
 #   off-centre counts as a change.
-# * jsQR stops trying inverted codes: zxing-cpp tries them on every upload, and a frame
-#   with no code costs jsQR up to twice as much with attemptBoth. The /identify page has
-#   no zxing upload, so it keeps attemptBoth.
+# * jsQR stops trying inverted codes (_QR_FAST_DONT_INVERT_EDITS below, only while zxing-cpp
+#   is reading): zxing-cpp tries them on every upload, and a frame with no code costs jsQR
+#   up to twice as much with attemptBoth. The /identify page has no zxing upload, so it
+#   keeps attemptBoth.
 # * The telemetry for a zxing read reports the server's decode time instead of 0.
 _QR_FAST_KIOSK_EDITS = (
     ("lit:num('qrlit',64,0,255), ms:num('qrms',100,0,2000)};",
@@ -1428,11 +1429,19 @@ _QR_FAST_KIOSK_EDITS = (
     ("      .catch(()=>{}); },\n    'image/jpeg', 0.7); }catch(e){ qrShotOff=true; }",
      "      .catch(()=>{}).then(free); },\n"
      "    'image/jpeg', 0.7); }catch(e){ qrShotOff=true; free(); }"),
-    ("const opt={inversionAttempts:'attemptBoth'};",
-     "const opt={inversionAttempts:'dontInvert'};"),
     ("const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass);",
      "const fd=ctx.getImageData(0,0,c.width,c.height).data; qrScene(fd);\n"
      "    const r=qrLadder(fd,c.width,c.height,qrPass);"),
+)
+
+# EMORI_QR_FAST, the kiosk landing, and only while zxing-cpp is there to read them: jsQR
+# stops trying inverted codes (dark-mode phone badges) because the hub's reader does on
+# every upload. A hub without zxing-cpp keeps attemptBoth (the server says so when it
+# builds the page), and so does a page whose uploads stopped (qrShotOff), or this page
+# would read fewer badges than it does with the flag off.
+_QR_FAST_DONT_INVERT_EDITS = (
+    ("const opt={inversionAttempts:'attemptBoth'};",
+     "const opt={inversionAttempts:qrShotOff?'attemptBoth':'dontInvert'};"),
 )
 
 # How long a page waits, at most, for the scan chime before it navigates. The chime is
@@ -1484,12 +1493,18 @@ _LANG_EPOCH_EDITS = (
 
 
 def kiosk_landing_template(*, qr_fast: bool = False, scan_ack: bool = False,
-                           lang_epoch: bool = False) -> str:
-    """VOICE_HTML with the badge-page flags that are on; VOICE_HTML itself with none."""
+                           lang_epoch: bool = False, zxing: bool = True) -> str:
+    """VOICE_HTML with the badge-page flags that are on; VOICE_HTML itself with none.
+
+    ``zxing`` says whether the hub's zxing-cpp reader is there (only read with
+    ``qr_fast``): without it jsQR keeps trying inverted codes itself.
+    """
 
     edits: tuple = ()
     if qr_fast:
         edits += _QR_FAST_SCANNER_EDITS + _QR_FAST_KIOSK_EDITS
+        if zxing:
+            edits += _QR_FAST_DONT_INVERT_EDITS
     if scan_ack:
         edits += _SCAN_ACK_KIOSK_EDITS
     if lang_epoch:

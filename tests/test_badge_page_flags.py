@@ -128,6 +128,7 @@ def test_every_combination_of_flags_applies_to_the_identify_page(qr_fast, scan_a
 def test_the_pages_with_every_flag_on_still_parse(monkeypatch, tmp_path, path):
     import re
 
+    monkeypatch.setitem(sys.modules, "zxingcpp", _FakeZxing())   # every edit applies
     on = {name: "1" for name in FLAGS}
     with _client(monkeypatch, **on) as client:
         html = client.get(path).text
@@ -154,6 +155,7 @@ def test_qr_fast_reads_back_a_canvas_it_resizes_only_when_the_camera_does(monkey
 
 
 def test_qr_fast_kiosk_pipelines_its_uploads_and_leaves_inverted_codes_to_zxing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "zxingcpp", _FakeZxing())
     with _client(monkeypatch, EMORI_QR_FAST="1") as client:
         landing, identify = client.get("/").text, client.get("/identify").text
     assert "if(now-qrShotAt<1200) return;" not in landing
@@ -162,11 +164,49 @@ def test_qr_fast_kiosk_pipelines_its_uploads_and_leaves_inverted_codes_to_zxing(
     assert "zxidle:num('qrzxidle',1000," in landing
     assert "zxquiet:num('qrzxquiet',10000," in landing
     assert "qrScene(fd);" in landing
-    assert "inversionAttempts:'dontInvert'" in landing
+    # Inverted codes go to zxing-cpp only while the uploads still run.
+    assert "inversionAttempts:qrShotOff?'attemptBoth':'dontInvert'" in landing
     assert "ms:(d&&d.ms)||0" in landing
     # /identify uploads nothing to zxing, so jsQR there keeps trying inverted codes.
     assert "inversionAttempts:'attemptBoth'" in identify
     assert "qrShotBusy" not in identify
+
+
+def test_qr_fast_on_a_hub_without_zxing_keeps_jsqr_reading_inverted_codes(monkeypatch):
+    """No zxing-cpp, no second reader: the landing page must not read fewer badges."""
+
+    monkeypatch.setitem(sys.modules, "zxingcpp", None)   # `import zxingcpp` now fails
+    with _client(monkeypatch, EMORI_QR_FAST="1") as client:
+        landing = client.get("/").text
+    assert "qrShotBusy=true" in landing                  # the rest of the flag still applies
+    assert "const opt={inversionAttempts:'attemptBoth'};" in landing
+    assert "dontInvert" not in landing
+
+
+_INVERT_HARNESS = """
+const location={search:''};
+const performance={now:()=>0};
+const seen=[];
+function jsQR(d,w,h,opt){ seen.push(opt.inversionAttempts); return null; }
+__QR_JS__
+const d=new Uint8ClampedArray(64*48*4).fill(128);
+qrLadder(d,64,48,0);
+qrShotOff=true;
+qrLadder(d,64,48,0);
+console.log(JSON.stringify(seen));
+"""
+
+
+@node
+def test_jsqr_tries_inverted_codes_again_once_the_uploads_have_stopped(tmp_path):
+    qr_js = pages.with_edits(pages._QR_SCAN_JS,  # noqa: SLF001 - the scanner's own JS
+                             pages._QR_FAST_DONT_INVERT_EDITS)  # noqa: SLF001
+    harness = tmp_path / "invert.js"
+    harness.write_text(_INVERT_HARNESS.replace("__QR_JS__", qr_js), encoding="utf-8")
+    run = subprocess.run([shutil.which("node"), harness.as_posix()],
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == ["dontInvert", "attemptBoth"]
 
 
 _SHOT_HARNESS = """
@@ -280,6 +320,18 @@ def test_without_qr_fast_the_server_decoder_is_the_one_it_always_was(monkeypatch
         reply = client.post("/api/qr-frame", content=_jpeg()).json()
     assert reply == {"ok": True, "bytes": reply["bytes"], "decoded": "EMORI:anna-001"}
     assert fake.calls == [("RGB", {})]
+
+
+def test_qr_fast_still_reads_with_a_zxing_that_has_no_qr_only_format(monkeypatch):
+    """A renamed format must not turn every upload into a silent failure."""
+
+    fake = _FakeZxing("EMORI:anna-001")
+    fake.BarcodeFormat = SimpleNamespace()
+    monkeypatch.setitem(sys.modules, "zxingcpp", fake)
+    with _client(monkeypatch, EMORI_QR_FAST="1") as client:
+        reply = client.post("/api/qr-frame", content=_jpeg()).json()
+    assert reply["decoded"] == "EMORI:anna-001"
+    assert fake.calls == [("L", {})]
 
 
 def test_qr_fast_survives_a_frame_that_is_not_an_image(monkeypatch):

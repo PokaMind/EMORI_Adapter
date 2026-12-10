@@ -1066,7 +1066,9 @@ than 4 levels (?qrscene=) for 10 s (?qrzxquiet=), uploads fall back to one a sec
 (?qrzxidle=); any change brings the fast cadence back. In the page's own jsQR reader the
 canvas is created with willReadFrequently and resized only when the camera's size changes
 (on /identify too), and jsQR no longer tries inverted codes on the landing page, since
-zxing-cpp does on every upload. Measured off the robot on 720p badge frames: about 15 ms
+zxing-cpp does on every upload -- only while it does: a hub without zxing-cpp or Pillow
+(logged once at start) and a page whose uploads stopped keep jsQR trying inverted codes
+itself. Measured off the robot on 720p badge frames: about 15 ms
 per decode against about 65 ms for the default call, with the same reads; the on-robot
 gain is not measured yet. Re-run the runbook's G-QR6 idle-CPU check on a bench robot
 before relying on it. Default 0 (off): the pages and the decoder are exactly as before.
