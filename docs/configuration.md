@@ -554,7 +554,11 @@ With 1:
   - When the session acknowledges an end (pokamind_session_end_progress step "received"),
     the robot plays its farewell and says a short acknowledgement plus the summary while
     Pokamind finishes its analysis; the completion is then not spoken a second time.
-    Nothing is spoken while the roleplay is live before that acknowledgement.
+    Nothing is spoken while the roleplay is live before that acknowledgement. From
+    then until the session is finalized nothing else moves the head: an analysis
+    cycle the session still relays makes no engagement motion, a turn it still arms
+    gets no "your turn" move and no second end, and the idle tick does not scan the
+    room (counters engagement_held_ending, idle_held_ending).
   - A robot-side end (watchdog, walk-away, presence) nods a soft "winding down" at once.
     Its grace is EMORI_END_GRACE_TALKED_S only if the session acknowledged; otherwise
     EMORI_END_GRACE_S from the session's last message (never later than before). The

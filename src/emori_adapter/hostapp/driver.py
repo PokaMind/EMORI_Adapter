@@ -2372,6 +2372,16 @@ class LiveDriver:
             with self._lock:
                 self.counters["engagement_suppressed_by_owner"] += 1
             return
+        if getattr(self, "ending_at", None) is not None:
+            # EMORI_EARLY_SUMMARY only (nothing else sets ending_at): the frame acknowledged
+            # the end, the farewell has the head and the robot is saying its goodbye. A
+            # cycle the frame still relays while it finalizes changes no motion: a nod or a
+            # lean-in after the bow, over the robot's own summary, reads as a session that
+            # never ended.
+            motion_trace.emit("engagement", action="held_ending")
+            with self._lock:
+                self.counters["engagement_held_ending"] += 1
+            return
         if self.hold_motion_while_listening and self._learner_has_floor():
             self._hold_engagement(intents)
             return
@@ -2611,6 +2621,15 @@ class LiveDriver:
             self.counters["turn_armed"] += 1
             self._turn_armed_seen = True
             gesture_end = self._gesture_end_wanted
+            # EMORI_EARLY_SUMMARY only (nothing else sets ending_at): the frame already
+            # acknowledged the end. A turn it still arms on the way out (its last sentence
+            # finishing after 'received') is no turn: no second `end`, and no "your turn"
+            # lean queued behind the farewell, after the robot has said goodbye.
+            ending = getattr(self, "ending_at", None) is not None
+        if ending:
+            self.watchdog.on_user_speaking(now=time.monotonic())
+            self.touch()
+            return {"ok": True}
         if gesture_end:
             # The page refuses `end` until its first turn has opened, and says so to nobody
             # who is listening. Ask again each time a turn opens: it ignores a repeat.
@@ -3041,6 +3060,13 @@ class IdleTicker:
         if self.still_while_listening and self._listening():
             self.driver.counters["idle_held_listening"] += 1
             return
+        if self._ending():
+            # EMORI_EARLY_SUMMARY only: the frame acknowledged the end and the robot is
+            # saying its goodbye while Pokamind finalizes. An 18-degree look_around in
+            # the middle of its own summary reads as a robot that stopped listening to the
+            # person it is talking to, so the head stays where the farewell left it.
+            self.driver.counters["idle_held_ending"] += 1
+            return
         self._seq += 1
         self.driver.counters["idle_ticks"] += 1
         if self._listening() or self._awaiting_reply():
@@ -3066,6 +3092,14 @@ class IdleTicker:
         self.driver.submit_legacy_motion(
             [R.look_around(self._seq, reason="idle: stay alive")], drop_if_busy=True
         )
+
+    def _ending(self) -> bool:
+        """The frame acknowledged the end (``ending_at``, set only with EMORI_EARLY_SUMMARY)."""
+
+        # A number, never just "not None": the tests drive this ticker with fakes that
+        # answer any attribute.
+        ending_at = getattr(self.driver, "ending_at", None)
+        return isinstance(ending_at, (int, float)) and not isinstance(ending_at, bool)
 
     def _session_starting(self) -> bool:
         """A session is open and no AI sentence has arrived yet (it is still loading)."""
