@@ -642,6 +642,13 @@ sudo cp deploy/robot/emori-hostapp.service    /etc/systemd/system/emori-hostapp.
 sudo cp deploy/robot/camera-bridge.service    /etc/systemd/system/emori-camera-bridge.service
 sudo cp deploy/robot/kiosk.service            /etc/systemd/system/emori-kiosk.service
 sudo cp deploy/robot/emori-voice-delay.service /etc/systemd/system/emori-voice-delay.service
+# Real-time audio. The limits that let PipeWire raise its own audio threads, as a drop-in for
+# the robot user's manager (the kiosk and voice-delay units above, and the hub's compose file,
+# carry them for their own processes), and the watcher that raises the kiosk browser's.
+sudo mkdir -p /etc/systemd/system/user@1000.service.d
+sudo cp deploy/robot/emori-audio-rt.conf \
+     /etc/systemd/system/user@1000.service.d/90-emori-audio-rt.conf
+sudo cp deploy/robot/emori-kiosk-audio-rt.service /etc/systemd/system/emori-kiosk-audio-rt.service
 # The hub's units and the fence that keeps exactly one of the two gateways running. Only
 # copied here: the flag file /opt/emori/HUB_IS_ROS, which deploy/robot/hub-stack.sh raises,
 # decides which of the two starts, so the host application stays the default.
@@ -668,6 +675,32 @@ sudo systemctl enable --now emori-clock.timer
 sudo systemctl restart reachy-mini-daemon
 sudo systemctl enable emori-voice-delay
 sudo systemctl enable --now emori-hostapp emori-camera-bridge emori-kiosk
+# Restarted so the copy just shipped runs. It leaves alone a thread that is already real-time,
+# and with EMORI_AUDIO_RT_WATCH=0 in .env it exits at once.
+sudo systemctl enable emori-kiosk-audio-rt
+sudo systemctl restart emori-kiosk-audio-rt \
+  || echo "  !! emori-kiosk-audio-rt did not start: systemctl status emori-kiosk-audio-rt"
+# The user manager reads its limits when it starts. It is not restarted here: that restarts
+# PipeWire under the hub, the kiosk and the voice delay, which all hold it open. A robot that
+# was already running gets them at its next boot.
+# EMORI_PROC_ROOT exists only so the tests can point it somewhere that is not /proc.
+audio_rt_in_force() {
+  local pid limit
+  pid="$(systemctl show -p MainPID --value user@1000.service 2>/dev/null || true)"
+  limit="$(awk '/^Max realtime priority/ {print $4}' \
+    "${EMORI_PROC_ROOT:-/proc}/${pid:-0}/limits" 2>/dev/null || true)"
+  case "$limit" in
+    unlimited) return 0 ;;
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$limit" -ge 88 ]
+}
+if audio_rt_in_force; then
+  echo "  real-time audio: in force"
+else
+  echo "  real-time audio: installed; in force from the next boot"
+  echo "     (sudo reboot with no session running)"
+fi
 
 # mDNS advert for the management dashboard, so a manager finds it on the LAN
 # without being told the robot's DHCP address. Skipped where avahi isn't present.

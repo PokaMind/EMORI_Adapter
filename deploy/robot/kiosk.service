@@ -27,6 +27,13 @@ Environment=EMORI_KIOSK_URL=http://localhost:8090/
 # runtime dir so PipeWire/Pulse (or ALSA via the audio group) can open the speaker.
 # 'pollen' is uid 1000 on the stock image; adjust if different (id -u pollen).
 Environment=XDG_RUNTIME_DIR=/run/user/1000
+# Real-time audio (see emori-audio-rt.conf): lets Chromium raise its audio threads to SCHED_RR,
+# which it does for those alone. Its renderers inherit the limit when they start.
+# emori-kiosk-audio-rt.service raises the audio threads it leaves at normal priority.
+# No LimitNICE: with it Chromium would also lower the nice value of its display threads, and
+# take CPU from the motion when the CPU is busy.
+LimitRTPRIO=95
+LimitMEMLOCK=64M
 ExecStart=/opt/emori/deploy/robot/start-kiosk.sh
 Restart=on-failure
 RestartSec=3

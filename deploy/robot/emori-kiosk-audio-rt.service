@@ -1,0 +1,34 @@
+# systemd unit: the kiosk browser's audio threads at real-time priority. See audio-rt-watch.py.
+# Install (install.sh step 9): sudo cp emori-kiosk-audio-rt.service /etc/systemd/system/
+#                              sudo systemctl enable --now emori-kiosk-audio-rt
+# Off: EMORI_AUDIO_RT_WATCH=0 in /opt/emori/.env, then sudo systemctl restart emori-kiosk-audio-rt.
+[Unit]
+Description=EMORI kiosk audio threads at real-time priority
+# Ordering only. It waits for the kiosk's threads by itself and follows the kiosk through its
+# restarts, so it neither stops with the kiosk nor holds it up.
+After=emori-kiosk.service
+
+[Service]
+Type=simple
+# The kiosk's user, so it reads the .env that user owns. One capability, to change the
+# scheduling of a thread; nothing else.
+User=pollen
+AmbientCapabilities=CAP_SYS_NICE
+CapabilityBoundingSet=CAP_SYS_NICE
+ExecStart=/usr/bin/python3 -I /opt/emori/deploy/robot/audio-rt-watch.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+# No RestrictRealtime=: it refuses the very call this makes.
+
+[Install]
+WantedBy=multi-user.target

@@ -41,6 +41,11 @@ services:
       # A container starts with an unlimited core-file size. A crash would write the hub's
       # memory, with the robot token and the audio buffers in it, to the card.
       core: {soft: 0, hard: 0}
+      # Real-time audio: pw-record and the PipeWire client in the hub raise their own data
+      # threads to SCHED_FIFO within this limit. No capability is needed for that: the kernel
+      # lets a process ask for up to its own RLIMIT_RTPRIO. nice 40 is the raw limit for -20.
+      rtprio: {soft: 95, hard: 95}
+      nice: {soft: 40, hard: 40}
     environment:
       - HOME=/home/pollen
       # rcl logging needs a directory this user can write.
