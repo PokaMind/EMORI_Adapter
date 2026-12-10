@@ -174,6 +174,21 @@ def test_only_the_engines_neutral_gaze_gets_through_and_slower(monkeypatch, trac
     assert ("engagement", {"action": "held_listening", "gaze": True}) in traced
 
 
+@pytest.mark.parametrize("speaking", ["cue", "player"])
+def test_the_held_gaze_yields_to_the_robots_own_voice(monkeypatch, traced, speaking):
+    # Holding must never move more than not holding: off, the lane yields to speech.
+    driver = _driver(monkeypatch, hold=True)
+    _floor(driver, "OPEN")
+    if speaking == "cue":
+        monkeypatch.setattr(type(driver.cue), "speaking", property(lambda self: True))
+    else:
+        driver.player.performing_speech = True
+    driver._submit_engagement([R.neutral_gaze(reason="idle / unknown")], _sig())
+    assert driver.player.batches == []
+    assert driver.counters["engagement_held_listening"] == 1
+    assert ("engagement", {"action": "held_listening", "gaze": False}) in traced
+
+
 @pytest.mark.parametrize("intent", [
     R.gaze_to(0.0, pitch_deg=10.0, reason="lean in"),                 # a different pose
     R.perk_antennas(),                                                # antennas only

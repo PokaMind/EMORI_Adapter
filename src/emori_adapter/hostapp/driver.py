@@ -2138,14 +2138,18 @@ class LiveDriver:
 
         The one move allowed through is the engine's own neutral gaze, slowed and head-only:
         nothing else, so a nod or a lean-in never reaches an open mic. The engine only asks
-        for one while it has no read on the learner at all.
+        for one while it has no read on the learner at all. Like the lane's normal path it
+        yields to the robot's own voice, so holding never moves more than not holding.
         """
 
         neutral = R.neutral_gaze().head
-        gaze = next((i for i in intents
-                     if getattr(i, "kind", "") == "goto" and getattr(i, "head", None) == neutral
-                     and getattr(i, "antennas", None) is None
-                     and getattr(i, "body_yaw", None) is None), None)
+        speaking = (bool(getattr(getattr(self, "cue", None), "speaking", False))
+                    or bool(getattr(self.player, "performing_speech", False)))
+        gaze = None if speaking else next(
+            (i for i in intents
+             if getattr(i, "kind", "") == "goto" and getattr(i, "head", None) == neutral
+             and getattr(i, "antennas", None) is None
+             and getattr(i, "body_yaw", None) is None), None)
         motion_trace.emit("engagement", action="held_listening", gaze=gaze is not None)
         with self._lock:
             self.counters["engagement_held_listening"] += 1
