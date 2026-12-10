@@ -101,5 +101,11 @@ companies out of reach.
 * **Restarts.** Orion-LD 1.12 has been seen to exit once under load. Every service
   restarts itself (`restart: unless-stopped`), and a robot that finds the broker gone
   skips that session's analytics rather than failing.
+* **A stuck QuantumLeap.** Seen once: QuantumLeap idle and answering `/health`, but
+  never answering a write. Orion-LD does not resend a failed notification, so updates
+  in that window are missing from the dashboards (the broker keeps each entity's latest
+  state). `emori-ql-watchdog.timer` (installed by `host-setup.sh`) sends a real write
+  every 5 minutes and restarts QuantumLeap after two that go unanswered:
+  `journalctl -t emori-ql-watchdog` lists each restart.
 * **No backups yet.** The databases live in Docker volumes on the boot volume. Snapshot
   the boot volume (also free within the allowance) if the history matters.

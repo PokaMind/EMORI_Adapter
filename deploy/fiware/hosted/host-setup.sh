@@ -53,7 +53,29 @@ mkdir -p state
 [ -f state/robots.json ] || echo '{"robots": []}' > state/robots.json
 chmod 755 state && chmod 644 state/robots.json
 
-# 5. The stack.
+# 5. The QuantumLeap watchdog (ql-watchdog.sh says why): every 5 minutes, from boot.
+install -m 755 ql-watchdog.sh /usr/local/sbin/emori-ql-watchdog
+cat > /etc/systemd/system/emori-ql-watchdog.service <<'UNIT'
+[Unit]
+Description=Restart QuantumLeap when it stops accepting writes
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/emori-ql-watchdog
+UNIT
+cat > /etc/systemd/system/emori-ql-watchdog.timer <<'UNIT'
+[Unit]
+Description=Probe QuantumLeap's write path every 5 minutes
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now emori-ql-watchdog.timer >/dev/null
+
+# 6. The stack.
 say "starting the stack (the first pull is about 6 GB)"
 docker compose up -d --build --quiet-pull
 docker compose ps --format 'table {{.Name}}\t{{.Status}}'
