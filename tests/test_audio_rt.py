@@ -211,6 +211,14 @@ def test_the_unified_hierarchy_is_looked_at_first():
     assert rt.CGROUPS[0] == "/sys/fs/cgroup/system.slice/emori-kiosk.service"
 
 
+def test_the_older_hierarchy_lists_its_threads_in_tasks(tmp_path):
+    group = tmp_path / "systemd" / "system.slice" / "emori-kiosk.service"
+    group.mkdir(parents=True)
+    (group / "tasks").write_text("20\n21\n", encoding="ascii")
+    (group / "cgroup.procs").write_text("20\n", encoding="ascii")
+    assert rt.kiosk_threads((str(tmp_path / "absent"), str(group))) == {20, 21}
+
+
 # ------------------------------------------------------------------ the off switch
 
 
