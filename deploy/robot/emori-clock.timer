@@ -1,0 +1,11 @@
+# systemd timer for emori-clock.service. See clock-fallback.py.
+[Unit]
+Description=EMORI clock fallback, every 15 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=15min
+RandomizedDelaySec=30s
+
+[Install]
+WantedBy=timers.target

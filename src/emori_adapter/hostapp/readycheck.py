@@ -2632,7 +2632,10 @@ _SSO_AHEAD_LIMIT_S = 60.0
 _SSO_BEHIND_LIMIT_S = 600.0
 _NTP_FIX = ("`sudo timedatectl set-ntp true`, then `timedatectl timesync-status` - and "
             "check that this network lets NTP (UDP 123) out. A CM4 has no RTC battery: "
-            "after every power-off its clock is wrong until NTP syncs")
+            "after every power-off its clock is wrong until NTP syncs. Where the network "
+            "blocks NTP, emori-clock sets it from Pokamind's HTTPS time at boot, on each "
+            "network joined and every 15 minutes: `sudo systemctl start emori-clock`, then "
+            "`journalctl -u emori-clock -n 5`")
 
 
 def _skew_words(clock: ClockProbe) -> str:

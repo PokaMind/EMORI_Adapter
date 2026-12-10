@@ -651,7 +651,20 @@ sudo cp deploy/robot/emori-hostapp-hub-fence.conf \
 for hub_unit in emori-hub.service emori-hub-resolv.path emori-hub-resolv.service; do
   sudo cp "deploy/hub/$hub_unit" "/etc/systemd/system/$hub_unit"
 done
+# The clock where NTP cannot get through (deploy/robot/clock-fallback.py). The robot has
+# no battery clock and Pokamind refuses a robot more than 2 s ahead or 47 s behind, so a
+# site that blocks NTP would otherwise get a robot that starts no session at all. A timer
+# checks every 15 minutes; a NetworkManager hook hands the site's DHCP time server to
+# timesyncd and checks on every network joined. NetworkManager runs only hooks owned by
+# root that no one else can write, hence install -o root -m 0755.
+sudo cp deploy/robot/emori-clock.service /etc/systemd/system/emori-clock.service
+sudo cp deploy/robot/emori-clock.timer   /etc/systemd/system/emori-clock.timer
+if [ -d /etc/NetworkManager/dispatcher.d ]; then
+  sudo install -o root -g root -m 0755 deploy/robot/emori-dhcp-ntp.dispatcher \
+       /etc/NetworkManager/dispatcher.d/90-emori-dhcp-ntp
+fi
 sudo systemctl daemon-reload
+sudo systemctl enable --now emori-clock.timer
 sudo systemctl restart reachy-mini-daemon
 sudo systemctl enable emori-voice-delay
 sudo systemctl enable --now emori-hostapp emori-camera-bridge emori-kiosk

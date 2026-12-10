@@ -1,0 +1,51 @@
+#!/bin/sh
+# NetworkManager hook, installed as /etc/NetworkManager/dispatcher.d/90-emori-dhcp-ntp,
+# root:root 0755 (NetworkManager runs no hook that anyone else could write).
+#
+# A site that blocks internet NTP usually hands out its own time server over DHCP
+# (option 42). NetworkManager asks for it (requested_ntp_servers) but, unlike
+# systemd-networkd, never tells systemd-timesyncd. This passes the site's servers on,
+# ahead of the usual pool servers so those still work where the site's do not, and asks
+# emori-clock to check the time whenever a network is joined.
+#
+# Acts only on an event that carries a DHCP lease: the robot's own hotspot, a static
+# address or a container bridge leave everything as it was.
+set -u
+ACTION="${2:-}"
+DROPIN_DIR=/run/systemd/timesyncd.conf.d
+DROPIN="$DROPIN_DIR/50-emori-dhcp-ntp.conf"
+
+case "$ACTION" in
+  up|dhcp4-change) ;;
+  *) exit 0 ;;
+esac
+[ -n "${DHCP4_IP_ADDRESS:-}" ] || exit 0
+
+SERVERS=""
+for server in ${DHCP4_NTP_SERVERS:-}; do
+  case "$server" in
+    *[!0-9A-Za-z.:-]*) continue ;;
+  esac
+  SERVERS="$SERVERS $server"
+done
+SERVERS="${SERVERS# }"
+
+CHANGED=0
+if [ -n "$SERVERS" ]; then
+  POOL="$(timedatectl show-timesync -p FallbackNTPServers --value 2>/dev/null || true)"
+  [ -n "$POOL" ] || POOL="0.debian.pool.ntp.org 1.debian.pool.ntp.org 2.debian.pool.ntp.org 3.debian.pool.ntp.org"
+  WANT="$(printf '# Written by %s from the DHCP lease on %s.\n[Time]\nNTP=%s %s' \
+    "$0" "${1:-?}" "$SERVERS" "$POOL")"
+  if [ "$(cat "$DROPIN" 2>/dev/null)" != "$WANT" ]; then
+    mkdir -p "$DROPIN_DIR"
+    printf '%s\n' "$WANT" > "$DROPIN.tmp" && mv -f "$DROPIN.tmp" "$DROPIN" && CHANGED=1
+  fi
+elif [ -e "$DROPIN" ]; then
+  # A new network without a time server of its own: the last site's must not linger.
+  rm -f "$DROPIN" && CHANGED=1
+fi
+if [ "$CHANGED" = 1 ]; then
+  systemctl --no-block try-restart systemd-timesyncd.service 2>/dev/null || true
+fi
+systemctl --no-block start emori-clock.service 2>/dev/null || true
+exit 0

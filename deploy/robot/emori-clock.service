@@ -1,0 +1,22 @@
+# systemd unit: keep the clock right where NTP cannot get through. See clock-fallback.py.
+# Started by emori-clock.timer (every 15 minutes) and by the NetworkManager hook
+# emori-dhcp-ntp.dispatcher (each new network). Does nothing while NTP is synchronized.
+# Install (install.sh step 9): sudo cp emori-clock.service emori-clock.timer /etc/systemd/system/
+#                              sudo systemctl enable --now emori-clock.timer
+[Unit]
+Description=EMORI clock fallback (Pokamind's HTTPS time when NTP cannot get through)
+Wants=network-online.target
+After=network-online.target systemd-timesyncd.service
+
+[Service]
+Type=oneshot
+# Root for one thing only, setting the clock: every other capability is dropped.
+ExecStart=/usr/bin/python3 -I /opt/emori/deploy/robot/clock-fallback.py
+TimeoutStartSec=90
+CapabilityBoundingSet=CAP_SYS_TIME
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
