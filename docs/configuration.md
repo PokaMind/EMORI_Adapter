@@ -396,6 +396,22 @@ a topic nobody chose.
 
 Shipped in `.env.example` as `EMORI_MENU_MAX_TRIES=3`, `EMORI_MENU_LISTEN_MS=12000`.
 
+### `EMORI_MENU_DIRECT_MODULE`
+
+```text
+One practice, no question. Pokamind module ids, comma-separated, best first. When the
+live menu holds one of them, a badge (or the anonymous button) starts that topic exactly
+as if its number had been tapped: no "say one, two, ..." prompt, no listening, and the
+session page speaks the usual "Starting <topic>" line over the load. Pokamind picks one of
+the module's scenarios at random, so a returning learner still meets a different one.
+A menu that holds none of them (the other kiosk language, a scope that dropped the module)
+asks exactly as before, so it can never start a module the robot is not scoped to.
+Empty (the default) always asks.
+```
+
+Not in `.env.example`: a per-site choice. Set it on the robot in
+`configs/site/settings.env` or `/opt/emori/.env`.
+
 ### `EMORI_MENU_EOS_SILENCE_MS`, `EMORI_MENU_EOS_MIN_VOICED_MS`, `EMORI_MENU_FLUSH_MS`
 
 ```text

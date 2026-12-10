@@ -353,9 +353,16 @@ def test_kiosk_never_auto_commits_the_default_topic():
     # started Converses difícils without the person ever choosing it.
     src = pages.VOICE_HTML
     assert "tries>=3" not in src
-    # exactly two mentions remain: the EXACT-match call site and the function definition
-    assert src.count("beginSession(") == 2
+    # exactly three mentions remain: the EXACT-match call site, the configured direct topic
+    # (EMORI_MENU_DIRECT_MODULE, tests/test_menu_direct_topic.py) and the function definition
+    assert src.count("beginSession(") == 3
+    assert "if(d.matched && d.exact){ beginSession(d,text); return; }" in src
+    assert "if(DIRECT){ msg.textContent=greet; beginSession(null,DIRECT); return; }" in src
     assert "function onMiss()" in src and "function giveUp()" in src
+    # A miss or a give-up never starts anything.
+    miss = src[src.index("function onMiss()"):src.index("function giveUp()")]
+    give_up = src[src.index("function giveUp()"):src.index("function giveUp()") + 1500]
+    assert "beginSession(" not in miss and "beginSession(" not in give_up.split("\nfunction ")[0]
     assert "S.menu_giving_up" in src
 
 

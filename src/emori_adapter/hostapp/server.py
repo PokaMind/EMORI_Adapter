@@ -525,6 +525,24 @@ def _load_menu(lang: str = "en") -> VoiceMenu:
     return VoiceMenu.default_menu()
 
 
+def direct_topic_key(menu: VoiceMenu) -> str | None:
+    """The option a badge starts WITHOUT the spoken question, or None to ask as usual.
+
+    ``EMORI_MENU_DIRECT_MODULE`` names Pokamind module ids, comma-separated, best first;
+    the first one the live menu holds is the topic. A menu without any of them (the other
+    kiosk language, a scope that dropped the module) asks exactly as before, so the setting
+    can never start a module this robot is not scoped to.
+    """
+
+    wanted = [m.strip() for m in os.environ.get("EMORI_MENU_DIRECT_MODULE", "").split(",")
+              if m.strip()]
+    for module_id in wanted:
+        for key, option in menu.options.items():
+            if option.module_id == module_id:
+                return key
+    return None
+
+
 def _menu_source(lang: str = "en") -> str | None:
     """The file _load_menu(lang) will read, or None for the built-in default.
 
@@ -2357,6 +2375,7 @@ def _build_app(overrides: dict | None = None):
             "__MENU_TUNING__": pages.script_json(tuning),
             "__OPTIONS__": pages.script_json(
                 [{"key": k, "name": o.name} for k, o in menu.options.items()]),
+            "__DIRECT__": pages.script_json(direct_topic_key(menu)),
         })
 
     @app.get("/identify", response_class=HTMLResponse)

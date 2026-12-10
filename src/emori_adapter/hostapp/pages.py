@@ -737,7 +737,7 @@ video{width:100%;aspect-ratio:16/9;max-height:40vh;object-fit:contain;display:bl
 <canvas id=c hidden></canvas>
 <script>
 """ + _SPEECH_JS + _QR_SCAN_JS + """
-const PROMPT=__PROMPT__, OPTIONS=__OPTIONS__, demo=__DEMO__;
+const PROMPT=__PROMPT__, OPTIONS=__OPTIONS__, demo=__DEMO__, DIRECT=__DIRECT__;
 const MENU=__MENU_TUNING__;  // grammar + confidence gate + listen deadline
 const v=document.getElementById('v'),c=document.getElementById('c'),ctx=c.getContext('2d');
 const qrbox=document.getElementById('qrbox'), qrlight=document.getElementById('qrlight');
@@ -807,8 +807,11 @@ async function onBadge(data){ if(phase!=='scan') return; const candidate=data||'
   try{ const r=await fetch('/api/identify',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({qr,lookup_only:true})});
     if(!r.ok) throw new Error('qr lookup'); const d=await r.json(); name=d.name||''; anon=!!d.anonymous; }
   catch(e){ phase='scan'; startCam(); return; }
-  title.textContent=S.which_session;
   const greet=(anon||!name)?(S.welcome+' '):(S.hello+' '+name+'. ');
+  // EMORI_MENU_DIRECT_MODULE: no question to answer. The topic starts as if its number
+  // had been tapped, and /session speaks the "Starting <topic>" cover over the load.
+  if(DIRECT){ msg.textContent=greet; beginSession(null,DIRECT); return; }
+  title.textContent=S.which_session;
   msg.textContent=greet+S.say_numbers;
   say(greet+PROMPT, listen); }
 // `speculative` marks an answer the END-OF-SPEECH EDGE guessed at (flushStt above), as
