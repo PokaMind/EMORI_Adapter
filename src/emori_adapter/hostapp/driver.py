@@ -244,6 +244,24 @@ def gesture_back_v2() -> bool:
     return (os.environ.get("EMORI_GESTURE_BACK_V2", "0") or "").strip() == "1"
 
 
+def hold_motion_while_listening() -> bool:
+    """``EMORI_HOLD_MOTION_WHILE_LISTENING=1``: the robot keeps quiet while the mic is open.
+
+    Off by default. On, the per-cycle engagement lane holds while the learner's turn is
+    armed or open and while their answer is being processed, and the "your turn" and
+    re-prompt gestures become slow head-only moves. Separate from ``EMORI_LISTEN_STILL``,
+    which only governs the idle ticker, so a robot that sets that one does not change.
+    """
+
+    return (os.environ.get("EMORI_HOLD_MOTION_WHILE_LISTENING", "0") or "").strip() == "1"
+
+
+# The watchdog states in which the learner's mic is live: the turn is armed or open, or the
+# answer was submitted and the page is processing it (its recorder runs again until the
+# reply starts).
+_LEARNER_FLOOR_STATES = frozenset(("ARMED", "OPEN", "SUBMITTED"))
+# The one engagement move EMORI_HOLD_MOTION_WHILE_LISTENING lets through, slowed to this.
+_HELD_GAZE_S = 1.2
 # The strict push back's idea of a steady command: no axis moved more than this (radians)
 # since the last tick. A command step is the robot moving, whoever authored it.
 _BACK_PUSH_STEADY_RAD = 0.005
@@ -1265,6 +1283,9 @@ class LiveDriver:
         # Config is read once, here, so a robot env change takes effect on restart -- the
         # same posture as the behaviour/translation tuning above.
         self._cue_config = CueConfig.from_env()
+        # EMORI_HOLD_MOTION_WHILE_LISTENING. Read once here like the cue config: off is
+        # every motion lane exactly as it was.
+        self._hold_motion_listening = hold_motion_while_listening()
         # hostapp | ros | none. Read once here, like every other motion knob: with the
         # ROS graph owning motion (or nobody owning it) the hostapp's OWN expressive
         # lanes stand down, which is the difference between a documented switch and a
@@ -1472,6 +1493,18 @@ class LiveDriver:
         """
 
         return self._cue_config
+
+    @property
+    def hold_motion_while_listening(self) -> bool:
+        """EMORI_HOLD_MOTION_WHILE_LISTENING, as read at construction."""
+
+        return bool(getattr(self, "_hold_motion_listening", False))
+
+    def _learner_has_floor(self) -> bool:
+        """The learner's mic is live: their turn is armed or open, or being processed."""
+
+        state = getattr(getattr(self, "watchdog", None), "state", None)
+        return getattr(state, "name", "") in _LEARNER_FLOOR_STATES
 
     @property
     def motion_owner(self) -> str:
@@ -2079,6 +2112,9 @@ class LiveDriver:
             with self._lock:
                 self.counters["engagement_suppressed_by_owner"] += 1
             return
+        if self.hold_motion_while_listening and self._learner_has_floor():
+            self._hold_engagement(intents)
+            return
         if not self.cue.speaking and not getattr(self.player, "performing_speech", False):
             motion_trace.emit("engagement", action="submitted")
             # A sentence that arrives while this runs takes the head from it straight away.
@@ -2091,6 +2127,33 @@ class LiveDriver:
         motion_trace.emit("engagement", action="yielded")
         with self._lock:
             self.counters["engagement_yielded_to_speech"] += 1
+
+    def _hold_engagement(self, intents: list) -> None:
+        """EMORI_HOLD_MOTION_WHILE_LISTENING: the learner has the floor, so this lane keeps quiet.
+
+        Every servo move is broadband noise at the head's own microphone, and the STT turned
+        the engagement lane's nods, lean-ins and antenna wiggles into answers the learner
+        never gave. The camera cycle still runs (translation, metrics, presence); only its
+        motion waits until the reply starts.
+
+        The one move allowed through is the engine's own neutral gaze, slowed and head-only:
+        nothing else, so a nod or a lean-in never reaches an open mic. The engine only asks
+        for one while it has no read on the learner at all.
+        """
+
+        neutral = R.neutral_gaze().head
+        gaze = next((i for i in intents
+                     if getattr(i, "kind", "") == "goto" and getattr(i, "head", None) == neutral
+                     and getattr(i, "antennas", None) is None
+                     and getattr(i, "body_yaw", None) is None), None)
+        motion_trace.emit("engagement", action="held_listening", gaze=gaze is not None)
+        with self._lock:
+            self.counters["engagement_held_listening"] += 1
+        if gaze is not None:
+            self.submit_legacy_motion(
+                [R.neutral_gaze(duration=max(_HELD_GAZE_S, float(gaze.duration)),
+                                reason="neutral gaze (held while listening)")],
+                drop_if_busy=True)
 
     def _ceremony_motion(self, move: tuple, fallback: list, *, reason: str) -> list:
         """Greeting/farewell as one of Pollen's own recordings, when armed.
@@ -2232,7 +2295,13 @@ class LiveDriver:
         self.watchdog.on_user_speaking(now=time.monotonic())
         # "Your turn" posture so the screenless user knows the mic is live. Distinct
         # from greeting_gesture (reserved for session start) -- a quieter attentive lean.
-        self.submit_legacy_motion(R.listening_gesture(reason="your turn (mic armed)"))
+        # With EMORI_HOLD_MOTION_WHILE_LISTENING it is slow and head-only, because it plays
+        # on a mic that has just opened; the engagement lane's antenna "recovery" that used
+        # to follow it is held with the rest of that lane (see _hold_engagement).
+        if self.hold_motion_while_listening:
+            self.submit_legacy_motion(R.listening_lean(reason="your turn (mic armed, quiet)"))
+        else:
+            self.submit_legacy_motion(R.listening_gesture(reason="your turn (mic armed)"))
         self.touch()
         return {"ok": True}
 
@@ -2943,6 +3012,12 @@ class WatchdogTicker:
                 self._request_pokamind_end("watchdog_force_ends")
 
     def _reprompt_gesture(self) -> None:
+        # EMORI_HOLD_MOTION_WHILE_LISTENING: a re-prompt lands on the learner's open mic, so
+        # it is the slow head-only lean, without the antenna flicks. `is True` because the
+        # tests drive this ticker with fakes that answer anything.
+        if getattr(self.driver, "hold_motion_while_listening", False) is True:
+            self.driver.submit_legacy_motion(R.reprompt_lean(reason="watchdog: re-prompt (quiet)"))
+            return
         self.driver.submit_legacy_motion(R.reprompt_gesture(reason="watchdog: re-prompt"))
 
     def on_reprompt_stage(self, stage: str) -> None:

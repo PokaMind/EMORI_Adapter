@@ -333,6 +333,37 @@ def listening_gesture(reason: str = "listening (your turn)") -> list[MotionInten
     ]
 
 
+def listening_lean(reason: str = "listening (your turn, quiet)") -> list[MotionIntent]:
+    """The quiet "your turn": the same attentive lean as ``listening_gesture``, head only.
+
+    Used with ``EMORI_HOLD_MOTION_WHILE_LISTENING=1``. It plays the moment the mic opens,
+    so it is slow (minimum-jerk over 0.9 s) and leaves the antennas where they are: an
+    antenna snap is a click at the head's own microphone.
+    """
+    return [
+        MotionIntent(kind="goto", head=HeadPose(pitch=-4.0), duration=0.9,
+                     interpolation="minjerk", reason=reason),
+    ]
+
+
+def reprompt_lean(reason: str = "re-prompt (quiet)") -> list[MotionIntent]:
+    """The quiet re-prompt: lean in with a gentle tilt, hold, settle back. Head only.
+
+    Used with ``EMORI_HOLD_MOTION_WHILE_LISTENING=1`` instead of ``reprompt_gesture``,
+    whose wide antenna flicks land on an open mic. Slow minimum-jerk moves, about as
+    long as the spoken line it may accompany, and like ``reprompt_gesture`` authored as
+    gotos so the v2 node composes them onto the learner's face.
+    """
+    tilt = HeadPose(pitch=-7.0, roll=8.0)
+    return [
+        MotionIntent(kind="goto", head=tilt, duration=0.9, interpolation="minjerk",
+                     reason=reason),
+        MotionIntent(kind="goto", head=tilt, duration=0.6, reason=reason + " (hold)"),
+        MotionIntent(kind="goto", head=HeadPose(pitch=-4.0), duration=0.9,
+                     interpolation="minjerk", reason=reason + " (settle)"),
+    ]
+
+
 def reprompt_gesture(reason: str = "re-prompt (take your time, I'm listening)") -> list[MotionIntent]:
     """The conversation watchdog's re-prompt: "still listening -- go ahead".
 
