@@ -102,6 +102,8 @@ def test_off_by_default_the_verb_and_the_poll_are_what_they_were(monkeypatch, tm
     assert _poll(client, "en") == server.PAGE_RELOAD_CMD
     page = client.get("/").text
     assert "lang_epoch" not in page and "phase='reload'" not in page
+    # Nor does the route grow a parameter: its OpenAPI schema is what it was.
+    assert "lang_epoch" not in client.get("/openapi.json").text
 
 
 def test_the_page_says_its_language_and_leaves_as_a_navigation(monkeypatch, tmp_path):

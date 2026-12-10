@@ -2173,7 +2173,7 @@ def _build_app(overrides: dict | None = None):
         return Response(content=badge_cue_wav, media_type="audio/wav")
 
     @app.get("/api/pending-cmd")
-    def pending_cmd(verbs: str = "", phase: str = "", page: str = "", lang_epoch: str = ""):
+    def pending_cmd(request: Request, verbs: str = "", phase: str = "", page: str = ""):
         # The kiosk /session page polls this and relays any queued command into the
         # Pokamind iframe. Commands are enqueued adapter-side by the gesture sensor
         # (head-tilt -> begin/end) and the walk-away watchdog. Single-slot, drain-on-read.
@@ -2201,6 +2201,9 @@ def _build_app(overrides: dict | None = None):
         # and has thrown away a badge it had just read. The language is the epoch, so a
         # restart or a there-and-back switch cannot make a stale page look current. A
         # start waiting in the slot still needs its reload, whatever the language.
+        # Read from the query string, not declared as a parameter: with the flag off the
+        # route, its OpenAPI schema included, is exactly what it was.
+        lang_epoch = request.query_params.get("lang_epoch", "") if lang_epoch_on else ""
         if (lang_epoch_on and lang_epoch and isinstance(cmd, _LanguageReload)
                 and lang_epoch == lang_state.current()
                 and not app.state.start_slot.waiting()):
