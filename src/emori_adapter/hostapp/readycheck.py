@@ -147,6 +147,16 @@ _HUB_NODE = "robot_link"
 _RUNTIME_ROS = "ros"
 _RUNTIME_HTTP = "http"
 _SINK_NODE_LINE = 'node.name = "emori_voice"'
+# Real-time audio (gate_audio_realtime). The PipeWire processes on the voice's way to the
+# speaker, whose data threads raise themselves once their limits allow it
+# (deploy/robot/emori-audio-rt.conf), and the kiosk browser's audio threads, which
+# emori-kiosk-audio-rt.service raises (deploy/robot/audio-rt-watch.py names the same two).
+_PIPEWIRE_AUDIO_PROCESSES = frozenset({"pipewire", "pipewire-pulse", "pw-loopback"})
+_KIOSK_CGROUP = "/sys/fs/cgroup/system.slice/emori-kiosk.service"
+_KIOSK_AUDIO_THREADS = frozenset({"AudioOutputDevi", "threaded-ml"})
+# The watcher looks once a second: a younger kiosk audio thread is not judged yet.
+_KIOSK_AUDIO_SETTLE_S = 3.0
+_AUDIO_RT_WATCH_OFF = frozenset({"0", "false", "no", "off"})
 # The v2 graph without Docker (deploy/robot/ros2_native/, Route B): install-native.sh
 # installs this unit, and a fenced robot that has it runs the robot node natively.
 _V2_NATIVE_UNIT = "/etc/systemd/system/reachy-mini-ros2.service"
@@ -473,6 +483,59 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
+class AudioThreads:
+    """How the threads that carry the voice are scheduled (gate_audio_realtime), from /proc.
+
+    ``pipewire`` holds (process, thread, policy) for each data thread of the PipeWire server,
+    its Pulse server and the voice delay; ``kiosk`` holds (thread, policy) for each of the kiosk
+    browser's audio threads old enough for the watcher to have seen it. Policy is the kernel's
+    number: 0 normal, 1 FIFO, 2 RR. Unprobed by default, so a record that predates the gate
+    SKIPs, never PASSes.
+    """
+
+    probed: bool = False
+    pipewire: tuple[tuple[str, str, int], ...] = ()
+    kiosk: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class ThreadStat:
+    """The fields of ``/proc/<pid>/task/<tid>/stat`` the audio gate reads."""
+
+    name: str
+    policy: int
+    start_ticks: int
+
+
+def thread_stat(text: str) -> ThreadStat | None:
+    """Parse one thread's ``stat`` line; None when it is not one.
+
+    The name sits in parentheses and may itself hold spaces or parentheses, so the fields are
+    counted from the LAST ``)``: the state is field 3, the start time 22 and the policy 41.
+    """
+
+    opened, closed = text.find("("), text.rfind(")")
+    if opened < 0 or closed < opened:
+        return None
+    fields = text[closed + 1:].split()
+    try:
+        return ThreadStat(name=text[opened + 1:closed], policy=int(fields[38]),
+                          start_ticks=int(fields[19]))
+    except (IndexError, ValueError):
+        return None
+
+
+def _is_data_loop(name: str) -> bool:
+    """PipeWire's data thread: ``data-loop.0`` in 1.x, ``pw-data-loop`` in older clients."""
+
+    return name.startswith("data-loop") or name == "pw-data-loop"
+
+
+def _realtime(policy: int) -> bool:
+    return (policy & ~0x40000000) in (1, 2)  # SCHED_FIFO, SCHED_RR; SCHED_RESET_ON_FORK masked
+
+
+@dataclass(frozen=True)
 class DashboardData:
     """What the dashboard's own SQLite file says about the last finished session.
 
@@ -637,6 +700,9 @@ class Evidence:
     camera_ros: CommandResult = CommandResult()      # v4l2-ctl on that device
     voice_delay_ms: str = ""                         # EMORI_VOICE_DELAY_MS, as written
     voice_nodes: CommandResult = CommandResult()     # pw-cli ls Node
+    # How the threads that carry the voice are scheduled (gate_audio_realtime).
+    audio_threads: AudioThreads = AudioThreads()
+    audio_rt_watch: str = ""                         # EMORI_AUDIO_RT_WATCH, as written
     # --- THIS robot's own Pokamind token -------------------------------------------
     token: TokenProbe = TokenProbe()
     # EMORI_ROBOT_ID as configured, slugged exactly like identity.py ("" = unset, i.e.
@@ -1189,6 +1255,48 @@ class SystemProbe:
         result = self.command(["timedatectl", "show", "-p", "NTPSynchronized", "--value"])
         answer = result.stdout.strip().lower() if result.available else ""
         return answer if result.returncode == 0 and answer in ("yes", "no") else ""
+
+    def audio_threads(self, proc: str = "/proc", kiosk_cgroup: str = _KIOSK_CGROUP) -> AudioThreads:
+        """How the threads that carry the voice are scheduled. Read-only: /proc and one file
+        of the kiosk unit's control group. ``proc`` and ``kiosk_cgroup`` exist for the tests."""
+
+        def small(path: str, limit: int = 4096) -> str:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    return handle.read(limit)
+            except OSError:
+                return ""
+
+        try:
+            pids = [name for name in os.listdir(proc) if name.isdigit()]
+            uptime_s = float(small(os.path.join(proc, "uptime")).split()[0])
+        except (OSError, ValueError, IndexError):
+            return AudioThreads()
+        try:
+            ticks = os.sysconf("SC_CLK_TCK")
+        except (AttributeError, ValueError, OSError):
+            ticks = 100
+        loops = []
+        for pid in pids:
+            process = small(os.path.join(proc, pid, "comm")).strip()
+            if process not in _PIPEWIRE_AUDIO_PROCESSES:
+                continue
+            try:
+                tids = os.listdir(os.path.join(proc, pid, "task"))
+            except OSError:
+                continue
+            for tid in sorted(tids):
+                stat = thread_stat(small(os.path.join(proc, pid, "task", tid, "stat")))
+                if stat is not None and _is_data_loop(stat.name):
+                    loops.append((process, stat.name, stat.policy))
+        kiosk = []
+        threads = small(os.path.join(kiosk_cgroup, "cgroup.threads"), 1 << 20).split()
+        for tid in sorted({word for word in threads if word.isdigit()}, key=int):
+            stat = thread_stat(small(os.path.join(proc, tid, "task", tid, "stat")))
+            if (stat is not None and stat.name in _KIOSK_AUDIO_THREADS
+                    and uptime_s - stat.start_ticks / ticks >= _KIOSK_AUDIO_SETTLE_S):
+                kiosk.append((stat.name, stat.policy))
+        return AudioThreads(probed=True, pipewire=tuple(loops), kiosk=tuple(kiosk))
 
     def speak(self, hostapp_url: str, lang: str, text: str) -> bool:
         """Say one line through the robot's speaker.  Best-effort; never raises.
@@ -1756,6 +1864,8 @@ def collect(probe) -> Evidence:
         voice_nodes=(probe.command(["pw-cli", "ls", "Node"])
                      if probe.env("EMORI_VOICE_DELAY_MS", "").strip() not in ("", "0")
                      else CommandResult()),
+        audio_threads=_probe_audio_threads(probe),
+        audio_rt_watch=probe.env("EMORI_AUDIO_RT_WATCH", "").strip(),
         reachy_base_url=reachy,
         pokamind_base=pokamind,
         sso=sso,
@@ -1994,6 +2104,17 @@ def _probe_file_text(probe, path: str) -> str:
     except Exception:  # noqa: BLE001 - a probe never raises; a fake might
         return ""
     return value if isinstance(value, str) else ""
+
+
+def _probe_audio_threads(probe) -> AudioThreads:
+    asker = getattr(probe, "audio_threads", None)
+    if not callable(asker):
+        return AudioThreads()
+    try:
+        value = asker()
+    except Exception:  # noqa: BLE001 - a probe never raises; a fake might
+        return AudioThreads()
+    return value if isinstance(value, AudioThreads) else AudioThreads()
 
 
 _CAM_ROS_NR_RE = re.compile(r"[0-9]{1,3}")
@@ -3700,6 +3821,48 @@ def gate_voice_tap(ev: Evidence) -> GateResult:
     return GateResult("voice_tap", PASS, "voice_tap_live")
 
 
+def gate_audio_realtime(ev: Evidence) -> GateResult:
+    """Whether the threads that carry the voice run at real-time priority.
+
+    WARN, not FAIL: at normal priority the voice still plays, and breaks up only when the CPU is
+    busy. PipeWire's server, its Pulse server and the voice delay raise their own data threads
+    once their limits allow it (deploy/robot/emori-audio-rt.conf and the voice-delay unit, in
+    force from the boot after install.sh installed them). emori-kiosk-audio-rt.service raises
+    the kiosk browser's audio threads, which Chromium leaves at normal priority; one younger
+    than a few seconds is not judged, as the watcher looks once a second.
+    """
+
+    threads = ev.audio_threads
+    if not threads.probed:
+        return GateResult("audio_realtime", SKIP, "audio_threads_unreadable")
+    if not threads.pipewire:
+        return GateResult("audio_realtime", SKIP, "pipewire_not_running")
+    slow = sorted({process for process, _thread, policy in threads.pipewire
+                   if not _realtime(policy)})
+    if slow:
+        return GateResult(
+            "audio_realtime", WARN, "audio_not_realtime",
+            f"PipeWire's audio threads run at normal priority ({', '.join(slow)}), so the voice "
+            "breaks up when the CPU is busy. A full deploy installs the limits that let them "
+            "raise it (/etc/systemd/system/user@1000.service.d/90-emori-audio-rt.conf, and "
+            "LimitRTPRIO in emori-voice-delay.service); they take effect at the next boot: "
+            "sudo reboot with no session running",
+        )
+    if any(not _realtime(policy) for _thread, policy in threads.kiosk):
+        if ev.audio_rt_watch.lower() in _AUDIO_RT_WATCH_OFF:
+            cure = ("EMORI_AUDIO_RT_WATCH is off in .env: remove that line, then "
+                    "sudo systemctl restart emori-kiosk-audio-rt")
+        else:
+            cure = ("`systemctl status emori-kiosk-audio-rt` (a full deploy installs it), "
+                    "then sudo systemctl restart emori-kiosk-audio-rt")
+        return GateResult(
+            "audio_realtime", WARN, "kiosk_audio_not_realtime",
+            "the kiosk browser's audio threads run at normal priority, so its voice breaks up "
+            f"when the CPU is busy. {cure}",
+        )
+    return GateResult("audio_realtime", PASS, "audio_realtime")
+
+
 def gate_admin(ev: Evidence) -> GateResult:
     """The phone superadmin service (emori-admin, :8070).
 
@@ -4636,6 +4799,7 @@ GATES = (
     gate_gesture,
     gate_voice_delay,
     gate_voice_tap,
+    gate_audio_realtime,
     gate_admin,
     gate_dashboard_data,
     gate_ros2,

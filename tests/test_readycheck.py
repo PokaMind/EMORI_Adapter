@@ -19,6 +19,7 @@ from emori_adapter.hostapp.readycheck import (
     SKIP,
     SPOKEN_LINES,
     WARN,
+    AudioThreads,
     ClockProbe,
     CommandResult,
     DashboardData,
@@ -120,6 +121,16 @@ def _tokenless(**overrides) -> Evidence:
     return _healthy(**base)
 
 
+# The green robot's audio: every data thread of PipeWire, its Pulse server and the voice
+# delay at SCHED_FIFO (1), and the kiosk's audio threads too.
+_REALTIME_AUDIO = AudioThreads(
+    probed=True,
+    pipewire=(("pipewire", "data-loop.0", 1), ("pipewire-pulse", "data-loop.0", 1),
+              ("pw-loopback", "data-loop.0", 1)),
+    kiosk=(("AudioOutputDevi", 1), ("threaded-ml", 1)),
+)
+
+
 # The green robot's menu: built from its Pokamind record, every name authored there.
 _HEALTHY_MENU = MenuProbe(
     True, "", _MENU_OPTIONS, source="/opt/emori/configs/site/auto/voice_topics.ca.yaml",
@@ -181,6 +192,8 @@ def _healthy(**overrides) -> Evidence:
         # Configured explicitly in .env, as every robot in service is, with a Pokamind
         # scope synced an hour ago and nothing waiting for a restart.
         site=_site(),
+        # PipeWire's data threads raised themselves, and the watcher raised the kiosk's.
+        audio_threads=_REALTIME_AUDIO,
     )
     base.update(overrides)
     return Evidence(**base)
@@ -270,7 +283,7 @@ def test_healthy_rig_passes_every_gate():
 
     assert [result.status for result in results] == [PASS] * len(results), _by_name(results)
     assert exit_code(results) == 0
-    assert len(results) == 28
+    assert len(results) == 29
 
 
 def test_a_public_only_check_has_no_add_on_gates_and_no_add_on_warnings():
@@ -1676,7 +1689,7 @@ def test_every_outcome_keeps_the_code_grammar_and_every_failure_has_a_hint():
             assert SAFE_CODE_RE.fullmatch(gate.code), (gate.name, gate.code)
             assert gate.status not in (FAIL, WARN) or gate.hint, gate.name
             seen_names.add(gate.name)
-    assert len(seen_names) == 28
+    assert len(seen_names) == 29
 
 
 def test_exit_code_is_nonzero_on_failure_and_strict_flags_skips():

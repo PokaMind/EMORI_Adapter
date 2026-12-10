@@ -198,6 +198,27 @@ learner.
 **Audio under systemd:** `kiosk.service` sets `XDG_RUNTIME_DIR=/run/user/1000`; ensure
 `pollen` is in the `audio` group and uid 1000 (`id pollen`), else adjust the unit.
 
+**Real-time audio:** at normal priority the voice breaks up whenever the CPU is busy. The
+image has no RTKit, so `install.sh` (step 9) installs the limits that let each audio process
+raise its own threads: `deploy/robot/emori-audio-rt.conf` as
+`/etc/systemd/system/user@1000.service.d/90-emori-audio-rt.conf` (PipeWire, pipewire-pulse,
+WirePlumber), `LimitRTPRIO` in the kiosk and voice-delay units, and `rtprio`/`nice` ulimits in
+the hub's compose file. Chromium still leaves its audio threads at normal priority, so
+`emori-kiosk-audio-rt.service` raises them (see `EMORI_AUDIO_RT_WATCH` in
+[configuration.md](configuration.md#emori_audio_rt_watch)). The user manager reads its limits
+when it starts: on a robot that was already running they take effect at the next boot. Check:
+```bash
+# 95
+grep 'Max realtime priority' /proc/$(pgrep -u pollen -x pipewire)/limits
+# FF 88 for the server and pipewire-pulse, FF 83 for pw-loopback
+ps -L -o tid=,cls=,rtprio=,comm= \
+  -p "$(pgrep -d, -u pollen -x 'pipewire|pipewire-pulse|pw-loopback')" | grep data-loop
+# "promoted <tid> AudioOutputDevi pid=<pid> was-policy=0 -> FIFO 70", once per thread
+journalctl -u emori-kiosk-audio-rt -n 20
+# PASS audio_realtime
+bash /opt/emori/deploy/robot/readycheck.sh | grep audio_realtime
+```
+
 **Trixie one-time:** in the kiosk's Chromium profile, set `chrome://flags → "PipeWire
 Camera support" = Disabled` (else Chromium ignores `/dev/video40`). Persists in `--user-data-dir`.
 
