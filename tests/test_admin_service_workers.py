@@ -197,6 +197,33 @@ def test_the_cache_holds_for_its_ttl_and_then_refreshes():
     assert cache.get("k", produce, now=103.1) == 2
 
 
+def test_a_no_is_asked_again_soon_and_a_yes_keeps_its_ttl():
+    """The robot's hotspot answers "no internet"; after a join the phone must see the
+    "yes" within seconds, not after the 30 s a remote answer is otherwise kept."""
+
+    cache = probes.TtlCache(30.0)
+    answers = iter([False, True, False])
+    produce = lambda: next(answers)  # noqa: E731
+
+    assert cache.get("internet", produce, now=100.0, miss_ttl_s=3.0) is False
+    assert cache.get("internet", produce, now=102.0, miss_ttl_s=3.0) is False
+    assert cache.get("internet", produce, now=103.5, miss_ttl_s=3.0) is True
+    assert cache.get("internet", produce, now=130.0, miss_ttl_s=3.0) is True
+    assert cache.get("internet", produce, now=134.0, miss_ttl_s=3.0) is False
+
+
+def test_the_internet_and_pokamind_answers_use_the_short_miss_ttl():
+    from pathlib import Path
+
+    from emori_adapter.admin import server
+
+    text = Path(server.__file__).read_text(encoding="utf-8")
+    assert text.count('remote_cache.get("internet", probes.internet_ok,\n') == 3
+    assert text.count("miss_ttl_s=INTERNET_MISS_TTL_S") == 3
+    assert text.count("miss_ttl_s=POKAMIND_MISS_TTL_S") == 1
+    assert server.INTERNET_MISS_TTL_S < server.REMOTE_TTL_S
+
+
 def test_a_producer_that_raises_becomes_a_cached_none_not_a_500():
     cache = probes.TtlCache(3.0)
 

@@ -77,6 +77,11 @@ OVERVIEW_TTL_S = 3.0
 # would put a request per 5 s on a remote origin for as long as it stays open,
 # and neither answer changes that fast.
 REMOTE_TTL_S = 30.0
+# ...except a "no", which a Wi-Fi join is about to change: the robot's own hotspot always
+# answers "no internet", and kept for 30 s that would still be on the phone well after the
+# join succeeded. On a robot the internet answer is NetworkManager's, read locally.
+INTERNET_MISS_TTL_S = 3.0
+POKAMIND_MISS_TTL_S = 10.0
 
 ENV_TOKEN = "EMORI_ADMIN_TOKEN"
 TOKEN_HEADER = "X-EMORI-Admin-Token"
@@ -890,13 +895,16 @@ def create_app(*, state: Optional[AdminState] = None, background: bool = True,
             jobs = {
                 "network": pool.submit(_safe, lambda: network.status(with_internet=False), {}),
                 "internet": pool.submit(
-                    _safe, lambda: remote_cache.get("internet", probes.internet_ok), None),
+                    _safe, lambda: remote_cache.get("internet", probes.internet_ok,
+                                                    miss_ttl_s=INTERNET_MISS_TTL_S),
+                    None),
                 "services": pool.submit(_safe, system_mod.services, {}),
                 "system": pool.submit(_safe, system_mod.info, {}),
                 "healthz": pool.submit(_safe, probes.hostapp_healthz, None),
                 "daemon": pool.submit(_safe, probes.daemon_ok, False),
                 "api_ok": pool.submit(
-                    _safe, lambda: remote_cache.get("pokamind", probes.pokamind_api_ok),
+                    _safe, lambda: remote_cache.get("pokamind", probes.pokamind_api_ok,
+                                                    miss_ttl_s=POKAMIND_MISS_TTL_S),
                     False),
                 "addon": pool.submit(_safe, _addon_overview, None),
                 "lang": pool.submit(_safe, _lang_now, None),
@@ -966,7 +974,8 @@ def create_app(*, state: Optional[AdminState] = None, background: bool = True,
         # The connectivity answer comes from the same 30 s cache the overview
         # uses: the Network tab polls this route hard during a join, and the
         # fallback leg of that probe is a real TCP handshake.
-        body["internet"] = bool(remote_cache.get("internet", probes.internet_ok))
+        body["internet"] = bool(remote_cache.get("internet", probes.internet_ok,
+                                                 miss_ttl_s=INTERNET_MISS_TTL_S))
         return _envelope(body)
 
     @app.post("/api/network/scan")
@@ -1874,7 +1883,9 @@ def create_app(*, state: Optional[AdminState] = None, background: bool = True,
             jobs = {
                 "network": pool.submit(_safe, lambda: network.status(with_internet=False), {}),
                 "internet": pool.submit(
-                    _safe, lambda: remote_cache.get("internet", probes.internet_ok), None),
+                    _safe, lambda: remote_cache.get("internet", probes.internet_ok,
+                                                    miss_ttl_s=INTERNET_MISS_TTL_S),
+                    None),
                 "token": pool.submit(_safe, _pokamind_now, None),
                 "site": pool.submit(_safe, _setup_site, None),
                 "langs": pool.submit(_safe, _setup_langs, None),

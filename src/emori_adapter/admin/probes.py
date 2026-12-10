@@ -218,12 +218,22 @@ class TtlCache:
         self._entries: dict[str, tuple[float, Any]] = {}
 
     def get(self, key: str, producer: Callable[[], Any], *,
-            now: Optional[float] = None) -> Any:
+            now: Optional[float] = None, miss_ttl_s: Optional[float] = None) -> Any:
+        """``miss_ttl_s``: how long a falsy answer is kept, when shorter than ``ttl_s``.
+
+        A "no" is the answer a person is busy changing (the robot just joined a network,
+        and the phone must not show "no internet" for half a minute after it has some).
+        """
+
         seconds = float(now if now is not None else time.monotonic())
         with self._lock:
             hit = self._entries.get(key)
-            if hit is not None and seconds - hit[0] < self.ttl_s:
-                return hit[1]
+            if hit is not None:
+                ttl = self.ttl_s
+                if not hit[1] and miss_ttl_s is not None:
+                    ttl = min(ttl, float(miss_ttl_s))
+                if seconds - hit[0] < ttl:
+                    return hit[1]
             try:
                 value = producer()
             except Exception:  # noqa: BLE001 - a probe must never 500 the overview
