@@ -499,10 +499,13 @@ echo "ORION_URL set"
 else sudo -n systemctl restart emori-hostapp; fi
 echo restarted
 """
-    done = subprocess.run(robot + ["bash -s"], input=script, text=True, capture_output=True)
-    say(done.stdout.strip())
+    # Bytes, not text: a text-mode pipe on Windows turns every \n into \r\n, and bash then
+    # reads "set -e\r" and "cd /opt/emori\r".
+    done = subprocess.run(robot + ["bash -s"], input=script.replace("\r\n", "\n").encode(),
+                          capture_output=True)
+    say(done.stdout.decode("utf-8", "replace").strip())
     if done.returncode != 0:
-        say(done.stderr.strip()[-800:])
+        say(done.stderr.decode("utf-8", "replace").strip()[-800:])
         return 1
     if not args.restart:
         say("in force from the next restart of the robot's EMORI service (a deploy does it)")
