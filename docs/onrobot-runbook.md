@@ -149,6 +149,11 @@ Decoder robustness is unit-tested off the robot in `tests/test_qr_reader_robustn
 (synthetic frames, the vendored `jsqr.js`); that is not a decode rate, which only the
 checks above can give.
 
+`EMORI_QR_FAST=1` (docs/configuration.md) uploads frames to the hub's zxing-cpp reader
+far more often while the scene moves. Before turning it on for a robot, run G-QR6 on a
+bench robot twice, with it off and on, and compare: the scene gate is meant to keep the
+idle kiosk where it was.
+
 ## Step 3 — install EMORI + speech models
 ```bash
 sudo mkdir -p /opt/emori && sudo chown pollen /opt/emori

@@ -2985,10 +2985,16 @@ class IdleTicker:
         tick_s: float = 5.0,
         head_reserved: Optional[Callable[[], bool]] = None,
         still_while_listening: bool = False,
+        attentive_while_starting: bool = False,
     ) -> None:
         self.driver = driver
         self.idle_after_s = idle_after_s
         self.tick_s = tick_s
+        # EMORI_START_ATTENTIVE_IDLE: while a session is open but its first AI sentence has
+        # not arrived (the Pokamind frame is still loading behind the covering line), the
+        # idle tick breathes at the person instead of scanning the room. The 7-10 s of
+        # dead air before the first word read as a robot that had lost interest.
+        self.attentive_while_starting = bool(attentive_while_starting)
         # Hold the body still while the learner has the floor (EMORI_LISTEN_STILL).
         # Every servo move is broadband noise at the head's own microphone - measured
         # on the robot at -26..-29 dBFS in the 4-8 kHz consonant band, as loud
@@ -3050,9 +3056,27 @@ class IdleTicker:
                 [R.attentive_breath(self._seq, reason="idle: listening")], drop_if_busy=True
             )
             return
+        if self.attentive_while_starting and self._session_starting():
+            # The same held, on-axis breath: the robot is about to talk to this person.
+            self.driver.submit_legacy_motion(
+                [R.attentive_breath(self._seq, reason="idle: session starting")],
+                drop_if_busy=True,
+            )
+            return
         self.driver.submit_legacy_motion(
             [R.look_around(self._seq, reason="idle: stay alive")], drop_if_busy=True
         )
+
+    def _session_starting(self) -> bool:
+        """A session is open and no AI sentence has arrived yet (it is still loading)."""
+
+        tracker = getattr(self.driver, "tracker", None)
+        if not getattr(tracker, "active", False):
+            return False
+        try:
+            return int(getattr(tracker, "utterances", 0) or 0) == 0
+        except (TypeError, ValueError):
+            return False
 
     def _listening(self) -> bool:
         """The user's turn is ARMED or OPEN (the conversation watchdog's state)."""

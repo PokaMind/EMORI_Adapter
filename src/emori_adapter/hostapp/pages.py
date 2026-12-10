@@ -1480,3 +1480,184 @@ def _early_summary_page(page: str) -> str:
 
 
 SESSION_HTML_EARLY_SUMMARY = _early_summary_page(SESSION_HTML)
+
+
+# --- Flag-gated variants of the two badge pages ---------------------------------------
+#
+# The badge-scan changes below are being proven on test robots, each behind its own env
+# flag that ships OFF (docs/configuration.md). With every flag off VOICE_HTML and
+# IDENTIFY_HTML are served exactly as written above, not one byte different: the golden
+# landing pages, and every test that reads these templates or runs _QR_SCAN_JS under
+# node, cannot tell the flags exist. So a flag adds no ``__TOKEN__`` to a template. It
+# EDITS the template through anchored ``(old, new)`` pairs, and ``with_edits`` refuses an
+# anchor that is missing or appears twice: a template change that moves an anchor fails
+# tests/test_badge_page_flags.py instead of serving a page with a flag half applied.
+
+
+def with_edits(template: str, edits) -> str:
+    """``template`` with each ``(old, new)`` of ``edits`` applied, in order, exactly once.
+
+    Raises ``ValueError`` when an ``old`` is not in the template exactly once.
+    """
+
+    for old, new in edits:
+        found = template.count(old)
+        if found != 1:
+            raise ValueError(f"page edit anchor found {found} times: {old[:60]!r}")
+        template = template.replace(old, new)
+    return template
+
+
+# EMORI_QR_FAST, both scanners. The canvas is read back on every tick, so Chromium is told
+# so up front instead of warning and switching it over after the second readback; and
+# its size is set only when the camera's changes, because assigning `width` clears and
+# reallocates the backing store even when the value is the same.
+_QR_FAST_SCANNER_EDITS = (
+    ("c.getContext('2d')", "c.getContext('2d',{willReadFrequently:true})"),
+    ("c.width=v.videoWidth; c.height=v.videoHeight; ctx.drawImage(v,0,0,c.width,c.height);",
+     "if(c.width!==v.videoWidth||c.height!==v.videoHeight){ c.width=v.videoWidth;"
+     " c.height=v.videoHeight; }\n    ctx.drawImage(v,0,0,c.width,c.height);"),
+)
+
+# EMORI_QR_FAST, the kiosk landing only: it is the page that uploads frames to zxing-cpp
+# (POST /api/qr-frame), which reads QR-only from greyscale with the flag on.
+#
+# * The upload is pipelined: one in flight, the next as soon as it answers and
+#   QRCFG.zxms (300 ms) has passed, instead of one every 1.2 s. A reply that never comes
+#   frees the slot after 5 s, so the second reader can never stop for good.
+# * The scene gate keeps the idle kiosk's cost where it was (runbook G-QR6): once a
+#   1/16-subsampled mean of the whole frame has not moved by more than QRCFG.scene for
+#   QRCFG.zxquiet (10 s), uploads fall back to one every QRCFG.zxidle (1 s). Any change
+#   brings the fast cadence straight back. Whole frame, not the crop, so a badge held up
+#   off-centre counts as a change.
+# * jsQR stops trying inverted codes (_QR_FAST_DONT_INVERT_EDITS below, only while zxing-cpp
+#   is reading): zxing-cpp tries them on every upload, and a frame with no code costs jsQR
+#   up to twice as much with attemptBoth. The /identify page has no zxing upload, so it
+#   keeps attemptBoth.
+# * The telemetry for a zxing read reports the server's decode time instead of 0.
+_QR_FAST_KIOSK_EDITS = (
+    ("lit:num('qrlit',64,0,255), ms:num('qrms',100,0,2000)};",
+     "lit:num('qrlit',64,0,255), ms:num('qrms',100,0,2000),\n"
+     "          zxms:num('qrzxms',300,0,5000), zxidle:num('qrzxidle',1000,0,10000),\n"
+     "          zxquiet:num('qrzxquiet',10000,0,600000), scene:num('qrscene',4,0,255)};"),
+    ("let qrShotAt=0, qrShotOff=false;",
+     "let qrShotAt=0, qrShotOff=false, qrShotBusy=false, qrShotSeq=0;\n"
+     "// Scene gate: a frame mean that has not moved for QRCFG.zxquiet means nobody is\n"
+     "// holding anything up, and the uploads slow to QRCFG.zxidle (G-QR6).\n"
+     "let qrSceneRef=-1, qrSceneAt=0;\n"
+     "function qrScene(d){ let s=0,n=0; for(let i=0;i<d.length;i+=64){ s+=qrLuma(d,i); n++; }\n"
+     "  const m=n?s/n:0, now=(typeof performance!=='undefined')?performance.now():0;\n"
+     "  if(qrSceneRef<0||Math.abs(m-qrSceneRef)>QRCFG.scene){ qrSceneRef=m; qrSceneAt=now; } }"),
+    ("  // 1.2s while scanning: this channel is now the SECOND DECODER, not just debug.\n"
+     "  // zxing-cpp server-side reads hand-held phone badges (small, angled, daylight) that\n"
+     "  // jsQR in this page cannot.\n"
+     "  if(now-qrShotAt<1200) return;\n"
+     "  qrShotAt=now;",
+     "  // Pipelined: this channel is the SECOND DECODER (zxing-cpp server-side reads the\n"
+     "  // hand-held phone badges jsQR here cannot). One upload in flight, the next once it\n"
+     "  // answers and QRCFG.zxms has passed; a reply that never comes frees it after 5 s.\n"
+     "  if(qrShotBusy&&now-qrShotAt<5000) return;\n"
+     "  if(now-qrShotAt<((now-qrSceneAt>QRCFG.zxquiet)?QRCFG.zxidle:QRCFG.zxms)) return;\n"
+     "  qrShotAt=now; qrShotBusy=true; const seq=++qrShotSeq;\n"
+     "  // Only this upload's own end frees the slot: a late answer to one given up on must\n"
+     "  // not let a second upload start beside the one now in flight.\n"
+     "  const free=()=>{ if(seq===qrShotSeq) qrShotBusy=false; };"),
+    ("try{ cv.toBlob(b=>{ if(!b) return;",
+     "try{ cv.toBlob(b=>{ if(!b){ free(); return; }"),
+    ("range:(st&&st.range)||0,ms:0},true);",
+     "range:(st&&st.range)||0,ms:(d&&d.ms)||0},true);"),
+    ("      .catch(()=>{}); },\n    'image/jpeg', 0.7); }catch(e){ qrShotOff=true; }",
+     "      .catch(()=>{}).then(free); },\n"
+     "    'image/jpeg', 0.7); }catch(e){ qrShotOff=true; free(); }"),
+    ("const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass);",
+     "const fd=ctx.getImageData(0,0,c.width,c.height).data; qrScene(fd);\n"
+     "    const r=qrLadder(fd,c.width,c.height,qrPass);"),
+)
+
+# EMORI_QR_FAST, the kiosk landing, and only while zxing-cpp is there to read them: jsQR
+# stops trying inverted codes (dark-mode phone badges) because the hub's reader does on
+# every upload. A hub without zxing-cpp keeps attemptBoth (the server says so when it
+# builds the page), and so does a page whose uploads stopped (qrShotOff), or this page
+# would read fewer badges than it does with the flag off.
+_QR_FAST_DONT_INVERT_EDITS = (
+    ("const opt={inversionAttempts:'attemptBoth'};",
+     "const opt={inversionAttempts:qrShotOff?'attemptBoth':'dontInvert'};"),
+)
+
+# How long a page waits, at most, for the scan chime before it navigates. The chime is
+# under 300 ms (scripts/build_badge_chime.py); the rest is the WAV's own load.
+SCAN_ACK_HOLD_MS = 400
+
+# EMORI_SCAN_ACK, both badge pages. A claimed badge is acknowledged at once: a short
+# content-free chime (static/badge-ok.wav) and a small nod (POST /api/gesture/ack, which
+# nods only for a claim the server accepted a moment ago). Only ever after a 202 -- a
+# refused badge keeps qrReject's own cue and gets neither. Navigating destroys this
+# document and a chime still playing with it, so the navigation waits for the chime,
+# never longer than SCAN_ACK_HOLD_MS after the claim.
+_SCAN_ACK_JS = """// A claimed badge: a chime and a nod at once, so the person knows it was read.
+let scanAckAudio=null, scanAckAt=0;
+function scanAck(){ scanAckAt=Date.now();
+  try{ const a=new Audio('/static/badge-ok.wav'); scanAckAudio=a;
+    a.onended=a.onerror=()=>{ if(scanAckAudio===a) scanAckAudio=null; };
+    a.play().catch(()=>{ if(scanAckAudio===a) scanAckAudio=null; }); }catch(e){ scanAckAudio=null; }
+  try{ fetch('/api/gesture/ack',{method:'POST'}).catch(()=>{}); }catch(e){} }
+// Leaving the page cuts a chime still playing: let it finish, but never wait past the hold.
+function scanAckThen(go){
+  const left=scanAckAudio?Math.max(0,__HOLD__-(Date.now()-scanAckAt)):0;
+  if(left>0) setTimeout(go,left); else go(); }
+""".replace("__HOLD__", str(SCAN_ACK_HOLD_MS))
+
+_SCAN_ACK_SCANNER_EDITS = (
+    ("let qrAcc=null;", _SCAN_ACK_JS + "let qrAcc=null;"),
+    ("if(r.status===202) return true;", "if(r.status===202){ scanAck(); return true; }"),
+)
+_SCAN_ACK_KIOSK_EDITS = _SCAN_ACK_SCANNER_EDITS + (
+    ("location.href=started.session_url; }",
+     "scanAckThen(()=>{ location.href=started.session_url; }); }"),
+)
+_SCAN_ACK_IDENTIFY_EDITS = _SCAN_ACK_SCANNER_EDITS + (
+    ("location.href=d.session_url; }", "scanAckThen(()=>{ location.href=d.session_url; }); }"),
+)
+
+# EMORI_LANG_EPOCH, the kiosk landing only. The page says which language it was rendered
+# in, so the server can hold back a language reload queued before this page existed (it
+# is already in the new language; reloading it mid-scan lost a badge that had just been
+# read). And a reload is a navigation: the page marks itself as leaving before it goes, so
+# a qr-frame reply or a claim still in flight cannot start a badge on a document that is
+# about to disappear.
+_LANG_EPOCH_EDITS = (
+    ("'&page='+pageId);", "'&page='+pageId+'&lang_epoch='+encodeURIComponent(LANG));"),
+    ("if(d.cmd==='reload'){ stopSpeech();",
+     "if(d.cmd==='reload'){ navigating=true; phase='reload'; stopSpeech();"),
+)
+
+
+def kiosk_landing_template(*, qr_fast: bool = False, scan_ack: bool = False,
+                           lang_epoch: bool = False, zxing: bool = True) -> str:
+    """VOICE_HTML with the badge-page flags that are on; VOICE_HTML itself with none.
+
+    ``zxing`` says whether the hub's zxing-cpp reader is there (only read with
+    ``qr_fast``): without it jsQR keeps trying inverted codes itself.
+    """
+
+    edits: tuple = ()
+    if qr_fast:
+        edits += _QR_FAST_SCANNER_EDITS + _QR_FAST_KIOSK_EDITS
+        if zxing:
+            edits += _QR_FAST_DONT_INVERT_EDITS
+    if scan_ack:
+        edits += _SCAN_ACK_KIOSK_EDITS
+    if lang_epoch:
+        edits += _LANG_EPOCH_EDITS
+    return with_edits(VOICE_HTML, edits) if edits else VOICE_HTML
+
+
+def identify_template(*, qr_fast: bool = False, scan_ack: bool = False) -> str:
+    """IDENTIFY_HTML with the badge-page flags that are on; IDENTIFY_HTML itself with none."""
+
+    edits: tuple = ()
+    if qr_fast:
+        edits += _QR_FAST_SCANNER_EDITS
+    if scan_ack:
+        edits += _SCAN_ACK_IDENTIFY_EDITS
+    return with_edits(IDENTIFY_HTML, edits) if edits else IDENTIFY_HTML

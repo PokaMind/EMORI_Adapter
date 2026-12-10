@@ -380,6 +380,21 @@ lane as before. Read at start-up.
 
 Shipped in `.env.example` as `#EMORI_HOLD_MOTION_WHILE_LISTENING=0` (commented out: the code default applies).
 
+### `EMORI_START_ATTENTIVE_IDLE`
+
+```text
+While a session is open but no AI sentence has arrived yet (the Pokamind frame is still
+loading behind the covering line), the idle tick performs the attentive breath -- head on
+the person, 1-2 degrees of pitch, antennas perked -- instead of the 18-degree look_around.
+Measured on a robot: 7-10 s of dead air between the end of the covering line and the first
+roleplay word, with look_around as the only motion, which read as a robot that had lost
+interest. Once the AI has spoken, and between sessions, the idle tick is unchanged; a turn
+that is armed or open still follows EMORI_LISTEN_STILL. Nothing about the covering line
+changes. Default 0 (off). Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_START_ATTENTIVE_IDLE=0` (commented out: the code default applies).
+
 ### `EMORI_MENU_GRAMMAR`
 
 ```text
@@ -1089,6 +1104,49 @@ while an add-on mode is active.
 
 Shipped in `.env.example` as `EMORI_SCAN_GREETING=0`.
 
+### `EMORI_QR_FAST`
+
+```text
+Faster badge reading. The hub's second reader (zxing-cpp, POST /api/qr-frame) decodes
+QR codes only, from a greyscale JPEG decode, and answers with its decode time, which the
+kiosk's emori_qr_badge telemetry then reports as `ms` for a zxing read. The kiosk
+landing page uploads frames pipelined: one in flight, the next once it has answered and
+300 ms have passed (?qrzxms=), instead of one every 1.2 s. A scene gate keeps an idle
+kiosk where it was: once a 1/16-subsampled mean of the whole frame has not moved by more
+than 4 levels (?qrscene=) for 10 s (?qrzxquiet=), uploads fall back to one a second
+(?qrzxidle=); any change brings the fast cadence back. In the page's own jsQR reader the
+canvas is created with willReadFrequently and resized only when the camera's size changes
+(on /identify too), and jsQR no longer tries inverted codes on the landing page, since
+zxing-cpp does on every upload -- only while it does: a hub without zxing-cpp or Pillow
+(logged once at start) and a page whose uploads stopped keep jsQR trying inverted codes
+itself. Measured off the robot on 720p badge frames: about 15 ms
+per decode against about 65 ms for the default call, with the same reads; the on-robot
+gain is not measured yet. Re-run the runbook's G-QR6 idle-CPU check on a bench robot
+before relying on it. Default 0 (off): the pages and the decoder are exactly as before.
+Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_QR_FAST=0` (commented out: the code default applies).
+
+### `EMORI_SCAN_ACK`
+
+```text
+Instant acknowledgement of a badge. The moment /api/badge/claim accepts a badge (202) the
+page plays a short content-free chime (static/badge-ok.wav, under 300 ms, written by
+scripts/build_badge_chime.py) and asks for a small nod (POST /api/gesture/ack, an
+8-degree nod dropped rather than queued when the robot is already moving). The server
+nods only once per claim it accepted in the last 5 s, never during a live session, never
+while an add-on mode owns the robot and never while the head is an input device
+(push-turn selection, the same rule the idle tick and the cue lane follow). A refused
+badge (which keeps its own cue, EMORI_UNREGISTERED_BADGE_FEEDBACK) gets neither the chime
+nor the nod. The chime is the same for every
+badge and reveals nothing about who scanned. The page waits for a chime still playing
+before it navigates, at most 400 ms after the claim. Default 0 (off): neither route
+exists. Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_SCAN_ACK=0` (commented out: the code default applies).
+
 ### `EMORI_MIC_GATE`, `EMORI_MIC_GATE_HALF_WIDTH_DEG`, `EMORI_MIC_GATE_FACE_HOLD_S`, `EMORI_MIC_GATE_CLOSE_AFTER_S`, `EMORI_MIC_GATE_REOPEN_AFTER_S`
 
 ```text
@@ -1288,6 +1346,23 @@ to be re-languaged in the field with no screen and no shell.
 ```
 
 Shipped in `.env.example` as `EMORI_LANG_TOGGLE=0`, `#EMORI_LANG_TOGGLE_WINDOW_S=2.5`.
+
+### `EMORI_LANG_EPOCH`
+
+```text
+A language switch (the toggle above, or the admin page) queues a `reload` for the landing
+page. Switched while the kiosk was on /session, the verb waited, and the NEXT landing page
+-- rendered after the switch, already in the new language -- reloaded for nothing,
+measured once in the middle of reading a badge (about 8 s lost). With 1 the landing page
+sends the language it was rendered in with its poll (`lang_epoch`), and the server serves
+a language reload only to a page whose language is not the kiosk's now; a stale one is
+dropped. A reload for any other reason (a start asked for from outside, the ROS `reload`
+command) is served as before, and so is any reload while a start is waiting. The page
+also marks itself as navigating before it reloads, so a badge read in that instant is
+not started on a page that is going away. Default 0 (off). Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_LANG_EPOCH=0` (commented out: the code default applies).
 
 ### `EMORI_PLAY_TARGET`
 

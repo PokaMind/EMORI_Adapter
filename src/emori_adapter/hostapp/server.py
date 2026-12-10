@@ -202,6 +202,22 @@ _SAFE_STATUS_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _QR_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,220}-rqh-[0-9a-f]{32}\Z")
 
 
+class _LanguageReload(str):
+    """``reload`` as the language switch queues it, with EMORI_LANG_EPOCH=1.
+
+    Equal to :data:`PAGE_RELOAD_CMD` everywhere (the slot, the verb filters, the JSON a page
+    reads), and still ITSELF when it comes back out of the driver's single slot. That is
+    how ``pending_cmd`` tells a language reload from the other reasons a landing page is
+    told to reload -- a start asked for from outside, the ROS ``reload`` command -- which
+    must always reach the page, whatever language it is in.
+    """
+
+    __slots__ = ()
+
+
+LANG_RELOAD_CMD = _LanguageReload(PAGE_RELOAD_CMD)
+
+
 def _decoded_qr_payload(value: object) -> str | None:
     """Accept only one small printable QR value without coercing arbitrary JSON.
 
@@ -222,6 +238,84 @@ def _decoded_qr_payload(value: object) -> str | None:
     if not value or len(value) > _MAX_QR_CHARS or not value.isprintable():
         return None
     return value
+
+
+def _decode_qr_grey(jpeg: bytes) -> tuple[str, int]:
+    """EMORI_QR_FAST: one camera JPEG's QR payload (or ``''``) and the decode time in ms.
+
+    QR only, from a greyscale decode: the JPEG decoder is asked for luma alone (``draft``),
+    and zxing-cpp looks for one symbology instead of every 1D and 2D one, from one byte a
+    pixel instead of converting RGB itself. Measured off the robot on 720p badge frames:
+    about 3x faster than the default call, with the same reads. A badge here is a QR code,
+    which is also all the page's own jsQR reader can read. Missing libraries degrade to
+    ``''`` exactly as the default decoder does.
+    """
+
+    started = time.perf_counter()
+    try:
+        import io
+
+        import zxingcpp
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(jpeg))
+        image.draft("L", image.size)
+        grey = image.convert("L")
+        # A zxing-cpp that ever renamed the format still reads, from greyscale and every
+        # format, instead of failing every upload into the except below.
+        qr_only = _zxing_qr_format(zxingcpp)
+        results = (zxingcpp.read_barcodes(grey, formats=qr_only) if qr_only is not None
+                   else zxingcpp.read_barcodes(grey))
+        text = str(results[0].text) if results else ""
+    except Exception:  # noqa: BLE001 - a decode failure must never break the upload
+        text = ""
+    return text, round((time.perf_counter() - started) * 1000)
+
+
+def _zxing_qr_format(zxingcpp) -> object | None:
+    """zxing-cpp's QR-only format, or ``None`` if this version has no such name."""
+
+    return getattr(getattr(zxingcpp, "BarcodeFormat", None), "QRCode", None)
+
+
+def _zxing_ready() -> bool:
+    """EMORI_QR_FAST: the hub's zxing-cpp reader (and Pillow) can be imported.
+
+    Asked once, when the app is built and only with the flag on, to decide whether the
+    landing page may leave inverted codes to the hub (pages._QR_FAST_DONT_INVERT_EDITS).
+    """
+
+    try:
+        import zxingcpp
+        from PIL import Image  # noqa: F401 - the decode needs it as much as zxing-cpp
+    except Exception:  # noqa: BLE001 - absent or broken is the same answer
+        return False
+    return callable(getattr(zxingcpp, "read_barcodes", None))
+
+
+class _ScanAck:
+    """EMORI_SCAN_ACK: one acknowledging nod per badge claim the server accepted.
+
+    ``/api/badge/claim`` arms it on a 202 and ``/api/gesture/ack`` takes it, so the nod
+    follows a real accepted claim, once, within ``window_s`` -- never a refused badge, and
+    never a request nobody's badge asked for.
+    """
+
+    def __init__(self, window_s: float = 5.0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self._window_s = window_s
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._armed_at: float | None = None
+
+    def arm(self) -> None:
+        with self._lock:
+            self._armed_at = self._clock()
+
+    def take(self) -> bool:
+        with self._lock:
+            armed, self._armed_at = self._armed_at, None
+            return armed is not None and self._clock() - armed <= self._window_s
 
 
 class _QrPriorityHandoff:
@@ -1266,6 +1360,7 @@ def _build_app(overrides: dict | None = None):
                 gesture_ticker.head_reserved_for_sensing if gesture_ticker is not None else None
             ),
             still_while_listening=os.environ.get("EMORI_LISTEN_STILL", "1") != "0",
+            attentive_while_starting=os.environ.get("EMORI_START_ATTENTIVE_IDLE", "0") == "1",
         )
         if ov.get("idle", True) and idle_after > 0
         else None
@@ -1469,6 +1564,14 @@ def _build_app(overrides: dict | None = None):
         if "scan_greeting" in ov
         else os.environ.get("EMORI_SCAN_GREETING", "0") == "1"
     )
+    # Badge-page changes being proven on test robots, each off by default
+    # (docs/configuration.md). With all three off the badge pages, the qr-frame reply and
+    # the language reload are exactly what they were, and the two routes the scan
+    # acknowledgement adds do not exist.
+    qr_fast_on = os.environ.get("EMORI_QR_FAST", "0") == "1"
+    scan_ack_on = os.environ.get("EMORI_SCAN_ACK", "0") == "1"
+    lang_epoch_on = os.environ.get("EMORI_LANG_EPOCH", "0") == "1"
+    scan_ack = _ScanAck()
 
     # Sessions minted via SSO but whose /session page hasn't loaded yet.
     pending: dict[str, SessionInfo] = {}
@@ -1528,7 +1631,9 @@ def _build_app(overrides: dict | None = None):
         driver.default_lang = target
         # The landing page is rendered in the OLD language and has no other way to find
         # out. It polls for exactly this verb (pages.VOICE_HTML) and reloads itself.
-        driver.enqueue_cmd(PAGE_RELOAD_CMD)
+        # With EMORI_LANG_EPOCH the verb says it is a language reload, so a page rendered
+        # after the switch, already in the new language, is not reloaded by it.
+        driver.enqueue_cmd(LANG_RELOAD_CMD if lang_epoch_on else PAGE_RELOAD_CMD)
         log.warning("kiosk language %s -> %s (%s)", previous, target,
                     reason or "idle double-turn gesture")
         line = _LANG_TOGGLE_LINES.get(target, "")
@@ -2036,8 +2141,13 @@ def _build_app(overrides: dict | None = None):
         # in-page decoder reads nothing.
         if _qr_frame_enabled():
             _qr_frame["jpeg"] = body
-        decoded = await asyncio.to_thread(_decode_qr_jpeg, body)
-        out = {"ok": True, "bytes": len(body)}
+        if qr_fast_on:
+            # QR-only greyscale, and the decode time goes back to the page's telemetry.
+            decoded, decode_ms = await asyncio.to_thread(_decode_qr_grey, body)
+            out = {"ok": True, "bytes": len(body), "ms": decode_ms}
+        else:
+            decoded = await asyncio.to_thread(_decode_qr_jpeg, body)
+            out = {"ok": True, "bytes": len(body)}
         if decoded:
             out["decoded"] = decoded
         return out
@@ -2072,12 +2182,47 @@ def _build_app(overrides: dict | None = None):
             return _unregistered_badge_response("badge/claim")
         result = await asyncio.to_thread(qr_handoff.reserve, value)
         if result == "accepted":
+            if scan_ack_on:
+                scan_ack.arm()
             return JSONResponse({"accepted": True}, status_code=202)
         if result == "already_claimed":
             _qr_refused("badge/claim", "qr_already_claimed (this card already started one)")
             return JSONResponse({"error_code": "qr_already_claimed"}, status_code=409)
         _qr_refused("badge/claim", "training_unavailable (the handover was refused)")
         return JSONResponse({"error_code": "training_unavailable"}, status_code=409)
+
+    if scan_ack_on:
+        @app.post("/api/gesture/ack")
+        def gesture_ack():
+            """The small nod that tells the person holding a badge it was read.
+
+            Only for a claim this server accepted a moment ago (``_ScanAck``), never while
+            a session is live, and dropped rather than queued when the robot is already
+            moving (``drop_if_busy``): it is an acknowledgement, never worth waiting for.
+            Not while the head is an input device either (push-turn selection, the same
+            ``head_reserved`` the cue lane, the skill intake and the idle tick stand down
+            for): a nod there wipes the detector's baseline just before the person is
+            asked to turn the head.
+            """
+
+            if not scan_ack.take():
+                return JSONResponse({"error_code": "no_claim"}, status_code=409)
+            if getattr(getattr(driver, "tracker", None), "active", False):
+                return {"ok": True, "moved": False}
+            if driver.head_reserved():
+                return {"ok": True, "moved": False}
+            moved = driver.submit_legacy_motion(
+                R.nod(depth_deg=8.0, duration=0.25, reason="badge scan ack"),
+                drop_if_busy=True)
+            return {"ok": True, "moved": bool(moved)}
+
+        @app.get("/static/badge-ok.wav")
+        def badge_ok_wav():
+            # Content-free and generated in this repository (scripts/build_badge_chime.py).
+            path = os.path.join(_STATIC_DIR, "badge-ok.wav")
+            if os.path.exists(path):
+                return FileResponse(path, media_type="audio/wav")
+            return JSONResponse({"error_code": "cue_unavailable"}, status_code=404)
 
     @app.get("/api/badge-cue")
     def badge_cue():
@@ -2088,7 +2233,7 @@ def _build_app(overrides: dict | None = None):
         return Response(content=badge_cue_wav, media_type="audio/wav")
 
     @app.get("/api/pending-cmd")
-    def pending_cmd(verbs: str = "", phase: str = "", page: str = ""):
+    def pending_cmd(request: Request, verbs: str = "", phase: str = "", page: str = ""):
         # The kiosk /session page polls this and relays any queued command into the
         # Pokamind iframe. Commands are enqueued adapter-side by the gesture sensor
         # (head-tilt -> begin/end) and the walk-away watchdog. Single-slot, drain-on-read.
@@ -2109,6 +2254,22 @@ def _build_app(overrides: dict | None = None):
                 driver.pop_cmd(only=frozenset({PAGE_RELOAD_CMD}))
         wanted = frozenset(verb for verb in verbs.split(",") if verb) or None
         cmd = driver.pop_cmd(only=wanted)
+        # EMORI_LANG_EPOCH: the landing page says which language it was rendered in. A
+        # language reload queued while no landing page was open (the switch came during a
+        # session's summary) is then found by the NEXT landing page, which was rendered
+        # after the switch and is already in the new language: reloading it gains nothing
+        # and has thrown away a badge it had just read. The language is the epoch, so a
+        # restart or a there-and-back switch cannot make a stale page look current. A
+        # start waiting in the slot still needs its reload, whatever the language.
+        # Read from the query string, not declared as a parameter: with the flag off the
+        # route, its OpenAPI schema included, is exactly what it was.
+        lang_epoch = request.query_params.get("lang_epoch", "") if lang_epoch_on else ""
+        if (lang_epoch_on and lang_epoch and isinstance(cmd, _LanguageReload)
+                and lang_epoch == lang_state.current()
+                and not app.state.start_slot.waiting()):
+            log.info("pending-cmd: dropped a language reload the landing page does not"
+                     " need (it is already in %s)", lang_epoch)
+            cmd = None
         # `home` is STICKY, unlike the single-slot begin/end verbs, and it OUTRANKS a
         # queued one.  Sticky because it is the only way a page learns its session died
         # robot-side, so one dropped poll (a stalled CM4 renderer, a lost response) would
@@ -2417,6 +2578,30 @@ def _build_app(overrides: dict | None = None):
             **(extra or {}),
         })
 
+    def _badge_template(build: Callable[..., str], base: str, **flags: bool) -> str:
+        """A badge page with the flags that are on; ``base`` itself when none is.
+
+        An edit that no longer applies is a bug tests/test_badge_page_flags.py catches; on
+        a robot it costs the flags, never the kiosk.
+        """
+
+        try:
+            return build(**flags)
+        except ValueError:
+            log.warning("badge page flags could not be applied; serving the page without them",
+                        exc_info=True)
+            return base
+
+    zxing_ready = qr_fast_on and _zxing_ready()
+    if qr_fast_on and not zxing_ready:
+        log.warning("EMORI_QR_FAST: zxing-cpp or Pillow is missing, so the hub reads no"
+                    " uploaded frame; the landing page keeps reading inverted codes itself")
+    voice_template = _badge_template(pages.kiosk_landing_template, pages.VOICE_HTML,
+                                     qr_fast=qr_fast_on, scan_ack=scan_ack_on,
+                                     lang_epoch=lang_epoch_on, zxing=zxing_ready)
+    identify_template = _badge_template(pages.identify_template, pages.IDENTIFY_HTML,
+                                        qr_fast=qr_fast_on, scan_ack=scan_ack_on)
+
     @app.get("/", response_class=HTMLResponse)
     def voice_page():  # kiosk landing = verbal topic selection (screenless, no picker)
         # Only onto a free robot: a target left over from a start that lost the race to a
@@ -2430,7 +2615,7 @@ def _build_app(overrides: dict | None = None):
         if waiting is not None:
             return RedirectResponse(waiting, status_code=302)
         menu, tuning = _menu_for()
-        return _page(pages.VOICE_HTML, extra={
+        return _page(voice_template, extra={
             # C: warm DNS+TLS to Pokamind while the visitor is still choosing.
             "__PRECONNECT__": _preconnect_links(site_runtime.app_origin()),
             "__PROMPT__": pages.script_json(menu.prompt),
@@ -2442,7 +2627,7 @@ def _build_app(overrides: dict | None = None):
 
     @app.get("/identify", response_class=HTMLResponse)
     def identify_page():  # QR staff-badge identity (optional; topic is chosen verbally on /)
-        return _page(pages.IDENTIFY_HTML)
+        return _page(identify_template)
 
     @app.get("/manual", response_class=HTMLResponse)
     def manual():  # typed launcher (dev / fallback)
