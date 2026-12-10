@@ -25,6 +25,12 @@ Placeholders:
   ``__TARGETS__``  JSON object of the ARISE target percentages
   ``__ATTMIN__``   JSON number, the attention threshold the KPI counts against
   ``__ERROR__``    JSON string, login error key (``""``, ``"bad"``, ``"rate"``)
+  ``__CAMERA__``   JSON bool, are camera-derived figures shown
+                   (``dashboard.camera_figures_shown``; off at a workplace)
+
+Labels follow Pokamind's own scorecard: the ``emotional_intelligence`` competency
+reads "Reading the room" (Catalan "Llegir el context") and ``engagement_presence``
+reads "Presence". No chart, table or tile label on this page names an emotion.
 """
 
 from __future__ import annotations
@@ -176,12 +182,19 @@ blank for every row. The analysis cycles are what fill it.",
  nochart:"Nothing measured in this window yet.",
  addon_help:"times each add-on mode was started",
  trends:"Trends", t_sessions:"Sessions per day", t_engagement:"Average engagement per day",
+ t_competency:"Average competency score per day",
+ camera_note:"No camera-based measure of staff is shown on this page or in the export. \\
+Inferring the engagement, attention or emotions of people at work from their face, voice or \\
+posture is prohibited by the EU AI Act (Art. 5(1)(f)).",
+ sess_scores:"Competency scores for this session",
+ nosess_scores:"Pokamind has not scored this session.",
+ trend_few:"fewer than two scored sessions",
  competency:"Team competency", competency_src:"averages of the Pokamind end-of-session scores",
- c_communication_clarity:"Communication clarity", c_engagement_presence:"Engagement & presence",
- c_emotional_intelligence:"Emotional intelligence", c_reasoning_quality:"Reasoning quality",
+ c_communication_clarity:"Communication clarity", c_engagement_presence:"Presence",
+ c_emotional_intelligence:"Reading the room", c_reasoning_quality:"Reasoning quality",
  c_technique_application:"Technique application", c_adaptability:"Adaptability",
  s_communication_clarity:"Clarity", s_engagement_presence:"Presence",
- s_emotional_intelligence:"Emotion", s_reasoning_quality:"Reasoning",
+ s_emotional_intelligence:"Reading the room", s_reasoning_quality:"Reasoning",
  s_technique_application:"Technique", s_adaptability:"Adapting",
  profile:"Competency profile",
  staff:"Staff progression", s_code:"Code", s_sessions:"Sessions", s_score:"Avg score",
@@ -302,13 +315,20 @@ els que l'omplen.",
  nochart:"Encara no s'ha mesurat res en aquesta finestra.",
  addon_help:"vegades que s'ha iniciat cada mode del complement",
  trends:"Tendències", t_sessions:"Sessions per dia", t_engagement:"Engagement mitjà per dia",
+ t_competency:"Puntuació mitjana de competència per dia",
+ camera_note:"Ni en aquesta pàgina ni a l'exportació no es mostra cap mesura del personal \\
+basada en la càmera. El Reglament europeu d'IA prohibeix inferir el compromís, l'atenció o \\
+les emocions de les persones a la feina a partir de la cara, la veu o la postura (art. 5.1.f).",
+ sess_scores:"Puntuacions de competència d'aquesta sessió",
+ nosess_scores:"Pokamind no ha puntuat aquesta sessió.",
+ trend_few:"menys de dues sessions puntuades",
  competency:"Competències de l'equip",
  competency_src:"mitjanes de les puntuacions de final de sessió de Pokamind",
- c_communication_clarity:"Claredat comunicativa", c_engagement_presence:"Engagement i presència",
- c_emotional_intelligence:"Intel\\u00b7ligència emocional", c_reasoning_quality:"Qualitat del raonament",
+ c_communication_clarity:"Claredat comunicativa", c_engagement_presence:"Presència",
+ c_emotional_intelligence:"Llegir el context", c_reasoning_quality:"Qualitat del raonament",
  c_technique_application:"Aplicació de la tècnica", c_adaptability:"Adaptabilitat",
  s_communication_clarity:"Claredat", s_engagement_presence:"Presència",
- s_emotional_intelligence:"Emoció", s_reasoning_quality:"Raonament",
+ s_emotional_intelligence:"Llegir el context", s_reasoning_quality:"Raonament",
  s_technique_application:"Tècnica", s_adaptability:"Adaptació",
  profile:"Perfil de competències",
  staff:"Progressió del personal", s_code:"Codi", s_sessions:"Sessions",
@@ -585,6 +605,11 @@ _DASH_BODY = """
 
 _MAIN_JS = """
 const TARGETS=__TARGETS__, ATTMIN=__ATTMIN__, ROBOT=__ROBOT__;
+// Off unless the robot serves no workplace or school (dashboard.camera_figures_shown):
+// the API then sends no camera-derived figure, and no block below is drawn for one.
+const CAMERA=__CAMERA__;
+// The compare metrics that are camera figures.
+const CAMK={avg_engagement:1,attention_pct:1,recovery_pct:1};
 const COMPS=["communication_clarity","engagement_presence","emotional_intelligence",
  "reasoning_quality","technique_application","adaptability"];
 // Pokamind chart palette: one brand blue, its light twin for the "before" ghost,
@@ -601,7 +626,7 @@ const PCTM={completion_pct:1,attention_pct:1,recovery_pct:1,uptime_pct:1};
 const COUNTM={n_sessions:1,unique_staff:1,completed:1,abandoned:1,robot_ended:1};
 const CMPT=["n_sessions","unique_staff","completed","abandoned","robot_ended",
  "completion_pct","avg_engagement","attention_pct","recovery_pct","competency_mean",
- "avg_duration_s"];
+ "avg_duration_s"].filter(k=>CAMERA||!CAMK[k]);
 const CMPK={n_sessions:"kpi_sessions",unique_staff:"kpi_staff",completed:"kpi_completed",
  abandoned:"kpi_abandoned",robot_ended:"kpi_robot_ended",
  completion_pct:"kpi_completion",avg_engagement:"kpi_engagement",
@@ -786,10 +811,12 @@ function renderTiles(){
  const axTotal=axKinds.reduce((n,k)=>n+(ax[k]||0),0);
  const finished=(s.completed||0)+Math.max(0,(s.abandoned||0)-(s.not_started||0));
  $('tiles').innerHTML=
-  tile('kpi_attention',s.attention_pct,{target:TARGETS.attention,help:t('attention_help'),
-   n:s.n_cycles,nlabel:'samples',floor:FLOOR.cycles})+
-  tile('kpi_recovery',s.recovery_pct,{target:TARGETS.recovery,help:t('recovery_help'),
-   n:s.attention_drops,nlabel:'drops',floor:FLOOR.drops})+
+  (CAMERA
+   ? tile('kpi_attention',s.attention_pct,{target:TARGETS.attention,help:t('attention_help'),
+      n:s.n_cycles,nlabel:'samples',floor:FLOOR.cycles})+
+     tile('kpi_recovery',s.recovery_pct,{target:TARGETS.recovery,help:t('recovery_help'),
+      n:s.attention_drops,nlabel:'drops',floor:FLOOR.drops})
+   : '')+
   tile('kpi_uptime',s.uptime_pct,{target:TARGETS.uptime,help:t('uptime_help')})+
   tile('kpi_completion',s.completion_pct,{target:TARGETS.completion,help:t('completion_help'),
    n:finished,nlabel:'finished',floor:FLOOR.finished})+
@@ -806,8 +833,8 @@ function renderTiles(){
    hint:t('d'+days)+' \u00b7 '+num(s.n_conversations)+' '+t('kpi_conversations').toLowerCase(),
    plain:1})+
   tile('kpi_staff',null,{text:num(s.unique_staff),hint:t('kpi_walkups')+': '+num(s.walkups),plain:1})+
-  tile('kpi_engagement',ok(s.avg_engagement)?s.avg_engagement*100:null,
-   {n:s.n_cycles,nlabel:'samples',floor:FLOOR.cycles})+
+  (CAMERA ? tile('kpi_engagement',ok(s.avg_engagement)?s.avg_engagement*100:null,
+   {n:s.n_cycles,nlabel:'samples',floor:FLOOR.cycles}) : '')+
   ((st.addon||axKinds.length)
    ? tile('kpi_addon',null,{text:num(axTotal),plain:1,help:t('addon_help'),
       hint:axKinds.map(k=>k+' '+num(ax[k])).join(' \u00b7 ')})
@@ -817,11 +844,13 @@ function renderTrend(){
  const tr=data.trend||{};
  const lab=(tr.day_list||[]).map(d=>d.slice(5));
  $('chart_sessions').innerHTML=bars(tr.sessions||[],tr.day_list||[]);
- const eng=tr.engagement||[], comp=(tr.competency||[]).map(v=>ok(v)?v/100:null);
+ const eng=CAMERA?(tr.engagement||[]):[], comp=(tr.competency||[]).map(v=>ok(v)?v/100:null);
  // A pair of empty axes reads as a chart that failed, not as a quiet fortnight.
+ // Without camera figures this is the competency line on its own (0..100).
  $('chart_engagement').innerHTML=(eng.some(ok)||comp.some(ok))
-  ? lines([{values:eng,color:C.pri2},{values:comp,color:C.pri}],lab,
-          {lo:0,hi:1,hiLabel:'100%'})
+  ? lines(CAMERA?[{values:eng,color:C.pri2},{values:comp,color:C.pri}]
+                :[{values:comp,color:C.pri}],lab,
+          {lo:0,hi:1,hiLabel:CAMERA?'100%':'100'})
   : '<p class=empt>'+esc(t('nochart'))+'</p>';
 }
 function renderComp(){
@@ -1031,17 +1060,17 @@ function renderMods(){
  const dupes={};
  rows.forEach(m=>{ const k=String(m.module_title||'').trim();
   if(k) dupes[k]=(dupes[k]||0)+1; });
- $('modshead').innerHTML=
-  ['m_module','m_n','m_completion','m_robot','m_notstarted','m_eng','m_comp']
-  .map(k=>'<th>'+esc(t(k))+'</th>').join('');
+ const cols=['m_module','m_n','m_completion','m_robot','m_notstarted','m_eng','m_comp']
+  .filter(k=>CAMERA||k!=='m_eng');
+ $('modshead').innerHTML=cols.map(k=>'<th>'+esc(t(k))+'</th>').join('');
  $('mods').innerHTML=rows.length?rows.map(m=>'<tr><td>'+
    esc(modLabel(m,dupes))+'</td><td>'+num(m.n_sessions)+'</td><td>'+
    pct(m.completion_pct)+'</td><td>'+num(m.robot_ended)+'</td><td>'+
-   num(m.not_started)+'</td><td>'+
-   pct(ok(m.avg_engagement)?m.avg_engagement*100:null)+
-   '</td><td style="color:'+mcol(m.competency_mean)+';font-weight:600">'+
+   num(m.not_started)+'</td>'+
+   (CAMERA?'<td>'+pct(ok(m.avg_engagement)?m.avg_engagement*100:null)+'</td>':'')+
+   '<td style="color:'+mcol(m.competency_mean)+';font-weight:600">'+
    one(m.competency_mean)+'</td></tr>').join('')
-  :'<tr><td colspan=7 class=muted>'+esc(t('empty'))+'</td></tr>';
+  :'<tr><td colspan='+cols.length+' class=muted>'+esc(t('empty'))+'</td></tr>';
 }
 
 // ---- the robot's motion, sentence by sentence ----------------------------
@@ -1090,6 +1119,8 @@ function renderImproved(){
 
 // ---- staff + sessions ----------------------------------------------------
 function trendMark(d){
+ // "" = fewer than two scored sessions and no camera fallback: no direction to claim.
+ if(!d) return '<span class=flatc title="'+esc(t('trend_few'))+'">\\u2014</span>';
  if(d==='improving') return '<span class=up>\\u2197 '+esc(t('improving'))+'</span>';
  if(d==='declining') return '<span class=down>\\u2198 '+esc(t('declining'))+'</span>';
  return '<span class=flatc>\\u2192 '+esc(t('flat'))+'</span>';
@@ -1098,36 +1129,38 @@ function renderStaff(){
  const rows=(data.persons&&data.persons.persons)||[];
  // `Scored` sits between Sessions and Avg score: the average is over those
  // alone, and 2-of-4 scored must not look identical to 4-of-4.
- $('staffhead').innerHTML=
-  ['s_code','s_sessions','s_scored','s_score','s_engagement','s_trend','s_last','s_flag']
-  .map(k=>'<th>'+esc(t(k))+'</th>').join('');
+ const cols=['s_code','s_sessions','s_scored','s_score','s_engagement','s_trend','s_last','s_flag']
+  .filter(k=>CAMERA||k!=='s_engagement');
+ $('staffhead').innerHTML=cols.map(k=>'<th>'+esc(t(k))+'</th>').join('');
  $('staff').innerHTML=rows.length?rows.map(p=>'<tr class=click data-code="'+
    esc(p.person_code)+'"><td>'+esc(p.person_code)+
    (p.kind==='walkup'?' <span class=pill title="'+esc(t('walkup_note'))+'">\\u2726</span>':'')+
    '</td><td>'+num(p.sessions)+'</td><td>'+num(p.scored_sessions)+'</td><td>'+
-   num(p.avg_competency)+'</td><td>'+
-   pct(ok(p.avg_engagement)?p.avg_engagement*100:null)+'</td><td>'+trendMark(p.trend)+
+   num(p.avg_competency)+'</td>'+
+   (CAMERA?'<td>'+pct(ok(p.avg_engagement)?p.avg_engagement*100:null)+'</td>':'')+
+   '<td>'+trendMark(p.trend)+
    '</td><td>'+ts(p.last_seen)+'</td><td>'+
    (p.coaching_flag?'<span class=chip>'+esc(t('coaching'))+'</span>':'')+'</td></tr>').join('')
-  :'<tr><td colspan=8 class=muted>'+esc(t('empty'))+'</td></tr>';
+  :'<tr><td colspan='+cols.length+' class=muted>'+esc(t('empty'))+'</td></tr>';
  Array.prototype.forEach.call($('staff').querySelectorAll('tr.click'),
   tr=>tr.addEventListener('click',()=>openPerson(tr.getAttribute('data-code'))));
 }
 function renderRecent(){
  const rows=(data.sessions&&data.sessions.sessions)||[];
- $('recenthead').innerHTML=['r_when','r_person','r_module','r_lang','r_dur','r_eng','r_scores','r_status']
-  .map(k=>'<th>'+esc(t(k))+'</th>').join('');
+ const cols=['r_when','r_person','r_module','r_lang','r_dur','r_eng','r_scores','r_status']
+  .filter(k=>CAMERA||k!=='r_eng');
+ $('recenthead').innerHTML=cols.map(k=>'<th>'+esc(t(k))+'</th>').join('');
  $('recent').innerHTML=rows.length?rows.map(r=>'<tr class=click data-id="'+esc(r.session_id)+'">'+
    '<td>'+ts(r.started_at)+'</td><td>'+esc(r.person_code)+'</td><td>'+
    esc(r.module||'\\u2014')+'</td><td>'+esc(r.lang||'\\u2014')+'</td><td>'+dur(r.duration_s)+
-   '</td><td>'+pct(ok(r.avg_engagement)?r.avg_engagement*100:null)+'</td><td>'+
-   (r.has_scores?t('yes'):t('no'))+'</td><td><span class=pill>'+esc(r.status||'')+
+   '</td>'+(CAMERA?'<td>'+pct(ok(r.avg_engagement)?r.avg_engagement*100:null)+'</td>':'')+
+   '<td>'+(r.has_scores?t('yes'):t('no'))+'</td><td><span class=pill>'+esc(r.status||'')+
    '</span>'+(r.end_reason?' <span class="pill mut" title="'+esc(t('robot_ended_help'))+
    '">'+esc(erName(r.end_reason))+'</span>':'')+'</td></tr>').join('')
-  :'<tr><td colspan=8 class=muted>'+esc(t('empty'))+'</td></tr>';
+  :'<tr><td colspan='+cols.length+' class=muted>'+esc(t('empty'))+'</td></tr>';
  // A whole column of dashes is the reader's question, so answer it once under
  // the table instead of thirty times inside it.
- $('recentnote').textContent=(rows.length&&!rows.some(r=>ok(r.avg_engagement)))
+ $('recentnote').textContent=(CAMERA&&rows.length&&!rows.some(r=>ok(r.avg_engagement)))
   ? t('noeng_all') : '';
  Array.prototype.forEach.call($('recent').querySelectorAll('tr.click'),
   tr=>tr.addEventListener('click',()=>openDetail(tr.getAttribute('data-id'))));
@@ -1161,7 +1194,7 @@ function renderChrome(){
  $('e_cmpradar').textContent=t('cmp_radar'); $('e_cmpbars').textContent=t('cmp_bars');
  $('h_trends').textContent=t('trends');
  $('h_tsessions').textContent=t('t_sessions');
- $('h_tengagement').textContent=t('t_engagement');
+ $('h_tengagement').textContent=t(CAMERA?'t_engagement':'t_competency');
  $('h_comp').textContent=t('competency'); $('h_comp_src').textContent=t('competency_src');
  $('h_funnel').textContent=t('funnel'); $('h_funnel_help').textContent=t('funnel_help');
  $('h_heat').textContent=t('heat'); $('h_heat_help').textContent=t('heat_help');
@@ -1173,7 +1206,8 @@ function renderChrome(){
  $('h_improved_help').textContent=t('improved_help');
  $('h_coach').textContent=t('coaching'); $('h_coach_help').textContent=t('coach_help');
  $('h_staff').textContent=t('staff'); $('framing').textContent=t('framing');
- $('h_recent').textContent=t('recent'); $('foot').textContent=t('footer');
+ $('h_recent').textContent=t('recent');
+ $('foot').textContent=t('footer')+(CAMERA?'':' '+t('camera_note'));
  $('dclose').textContent=t('close');
 }
 function renderAll(){ renderChrome(); renderTiles(); renderTrend(); renderComp();
@@ -1206,14 +1240,21 @@ async function openDetail(id){
   (d.session&&d.session.person_code||'')+' \\u00b7 '+ts(d.session&&d.session.started_at);
  const cy=d.cycles||[];
  const lab=cy.length?[ts(cy[0].ts).slice(11),ts(cy[cy.length-1].ts).slice(11)]:[];
+ // Without camera figures the API sends no curve; the session's own competency
+ // scores take its place.
+ const sc=(d.session&&d.session.scores)||{}, sv=COMPS.map(k=>sc[k]);
  // An empty grid with a target line across it is not a curve, and reads like a
  // session where nobody was engaged.
- $('dchart').innerHTML='<p class="hint">'+esc(t('curve'))+'</p>'+
-  (cy.length?lines(
-   [{values:cy.map(c=>c.engagement_score),color:C.pri},
-    {values:cy.map(c=>c.attention),color:C.pri2}],
-   lab,{lo:0,hi:1,hiLabel:'100%',target:ATTMIN})
-  :'<p class=empt>'+esc(t('nocurve'))+'</p>');
+ $('dchart').innerHTML=CAMERA
+  ? '<p class="hint">'+esc(t('curve'))+'</p>'+
+    (cy.length?lines(
+     [{values:cy.map(c=>c.engagement_score),color:C.pri},
+      {values:cy.map(c=>c.attention),color:C.pri2}],
+     lab,{lo:0,hi:1,hiLabel:'100%',target:ATTMIN})
+    :'<p class=empt>'+esc(t('nocurve'))+'</p>')
+  : '<p class="hint">'+esc(t('sess_scores'))+'</p>'+
+    radar(radarHas(sv)?[{values:sv,color:C.pri,name:t('sess_scores')}]:[],shortComps())+
+    (radarHas(sv)?'':'<p class=empt>'+esc(t('nosess_scores'))+'</p>');
  $('devs').innerHTML=motionLines(d.plan_counts)+'<b>'+esc(t('events'))+'</b>'+(d.events||[]).map(e=>
   '<div>'+ts(e.ts)+' \\u00b7 '+esc(e.kind)+'</div>').join('');
  $('dlg').showModal();

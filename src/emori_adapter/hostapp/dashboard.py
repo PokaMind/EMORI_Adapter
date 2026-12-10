@@ -51,6 +51,10 @@ Env:
   ``EMORI_DASH_SALT``      also keys the login cookie (see :func:`_cookie_key`)
   ``EMORI_ROBOT_NAME``     display name in the header (falls back to ``EMORI_ROBOT_ID``)
   ``EMORI_HEARTBEAT_S``    the uptime denominator (must match the writer's cadence)
+  ``EMORI_DASH_CAMERA_FIGURES``  off by default: the camera-derived figures
+                           (engagement, attention, recovery) are left out of every
+                           route; on only where the robot serves no workplace or
+                           school (see :func:`withhold_camera`)
 """
 
 # NOTE: no `from __future__ import annotations` -- FastAPI evaluates handler
@@ -1200,9 +1204,28 @@ def funnel(store: Any, months: int = FUNNEL_DEFAULT_MONTHS, *,
 # `end_reason` is appended AFTER the competencies rather than beside `status`: a
 # review workbook built on this export addresses the score columns by position, and
 # the point of adding a column is not to move the six that were already there.
+# The column a manager reads for each competency. The keys stay Pokamind's data contract;
+# only the header changes. `emotional_intelligence` is a conversation skill (how well the
+# learner read the other person in the role-play), and Pokamind's own scorecard calls it
+# "Reading the room". An "emotion" column on a staff spreadsheet reads as a measure of the
+# person's emotions, which the EU AI Act forbids inferring at work (Art. 5(1)(f)).
+# `engagement_presence` is "Presence" there, and must not be read as the camera's
+# engagement figure, which the export leaves out (CAMERA_EXPORT_COLUMNS).
+EXPORT_COMPETENCY_HEADERS = {"emotional_intelligence": "reading_the_room",
+                             "engagement_presence": "presence"}
+
 EXPORT_COLUMNS = (("session_id", "started_at", "person_code", "kind", "lang",
                    "module", "duration_s", "avg_engagement", "status")
-                  + COMPETENCIES + ("end_reason",))
+                  + tuple(EXPORT_COMPETENCY_HEADERS.get(key, key) for key in COMPETENCIES)
+                  + ("end_reason",))
+# The export's columns that come from the camera analysis (see camera_figures_shown).
+CAMERA_EXPORT_COLUMNS = ("avg_engagement",)
+
+
+def export_columns(*, camera: bool = True) -> list:
+    """The export's header: :data:`EXPORT_COLUMNS`, less the camera columns when withheld."""
+
+    return [c for c in EXPORT_COLUMNS if camera or c not in CAMERA_EXPORT_COLUMNS]
 
 
 def _csv_safe(value: Any) -> str:
@@ -1219,18 +1242,22 @@ def _csv_safe(value: Any) -> str:
 
 
 def export_rows(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = None,
-                limit: int = MAX_EXPORT_ROWS) -> list[list]:
+                limit: int = MAX_EXPORT_ROWS, camera: bool = True) -> list[list]:
     """The export as a list of rows (header first).  Same privacy rules as the API.
 
     Everything here is already in ``/api/dashboard/sessions``; the CSV exists so a
     review can be prepared off the robot.  It therefore carries exactly the same
     fields — the STORED (de-identified) session id, the ``S-xxxxxx`` pseudonym —
     and above all NOT ``analysis_excerpt``, the only free text the store holds.
+    ``camera=False`` leaves out :data:`CAMERA_EXPORT_COLUMNS`, as the route does
+    unless camera figures are switched on.
     """
 
     seconds = float(now if now is not None else time.time())
     since = seconds - days * 86400.0
     capped = max(1, min(int(limit or MAX_EXPORT_ROWS), MAX_EXPORT_ROWS))
+    keep = [i for i, c in enumerate(EXPORT_COLUMNS)
+            if camera or c not in CAMERA_EXPORT_COLUMNS]
     rows: list[list] = [list(EXPORT_COLUMNS)]
     for row in _rows(store,
                      "SELECT session_id, started_at, person_code, person_kind, lang, "
@@ -1255,11 +1282,11 @@ def export_rows(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = 
             *["" if scores.get(key) is None else scores[key] for key in COMPETENCIES],
             _csv_safe(row.get("end_reason") or ""),
         ])
-    return rows
+    return [[row[i] for i in keep] for row in rows]
 
 
 def export_csv(store: Any, days: int = DEFAULT_DAYS, *,
-               now: Optional[float] = None) -> str:
+               now: Optional[float] = None, camera: bool = True) -> str:
     """:func:`export_rows` rendered as CSV text (CRLF, BOM).
 
     The BOM is there because the file is opened by double-click in Excel on a
@@ -1268,7 +1295,7 @@ def export_csv(store: Any, days: int = DEFAULT_DAYS, *,
 
     buffer = io.StringIO()
     csv.writer(buffer, quoting=csv.QUOTE_MINIMAL).writerows(
-        export_rows(store, days, now=now))
+        export_rows(store, days, now=now, camera=camera))
     return "\ufeff" + buffer.getvalue()
 
 
@@ -1328,8 +1355,15 @@ def trend(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = None) 
             "competency": competency}
 
 
-def persons(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = None) -> dict:
+def persons(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = None,
+            engagement_fallback: bool = True) -> dict:
     """Pseudonymous per-person progression + the coaching flag.
+
+    ``engagement_fallback=False`` is how the page is served unless camera figures are
+    switched on (:func:`camera_figures_shown`): with fewer than two scored sessions
+    the trend is then ``""`` (no evidence) instead of a direction read off the camera
+    engagement series, because that direction is itself a camera-derived figure about
+    one person.
 
     Only sessions that left EVIDENCE are counted -- at least one cycle row, or a
     competency score.  An SSO mint that was never opened, and the junk rows a
@@ -1402,11 +1436,14 @@ def persons(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = None
         # series scaled to 0..100 -- same range, but NOT the same units, so it
         # gets its own flat band (see TREND_FLAT_BAND_ENGAGEMENT).
         scored = len(means) >= 2
-        series = means if scored else [
-            None if e is None else e * 100.0 for e in engagements]
-        direction = _direction(
-            series, band=TREND_FLAT_BAND if scored else TREND_FLAT_BAND_ENGAGEMENT)
-        slope = _slope(series)
+        if scored or engagement_fallback:
+            series = means if scored else [
+                None if e is None else e * 100.0 for e in engagements]
+            direction = _direction(
+                series, band=TREND_FLAT_BAND if scored else TREND_FLAT_BAND_ENGAGEMENT)
+            slope = _slope(series)
+        else:
+            series, direction, slope = [], "", 0.0
         avg_competency = _mean(means)
         # Two independent reasons to suggest a conversation, and both now demand
         # competency evidence:
@@ -1435,7 +1472,7 @@ def persons(store: Any, days: int = DEFAULT_DAYS, *, now: Optional[float] = None
             "avg_competency": None if avg_competency is None else round(avg_competency, 1),
             "competencies": competencies,
             "trend": direction,
-            "trend_slope": round(slope, 2),
+            "trend_slope": round(slope, 2) if direction else None,
             # The slope of the SCORED series alone, whatever `trend_slope` was
             # computed from.  None below two scored sessions: a slope through one
             # point is 0.0, and a rendered 0.0 reads as "measured, no movement".
@@ -1619,10 +1656,103 @@ def _addon_snapshot(addon_status: Any) -> Optional[dict]:
 
 
 # --------------------------------------------------------------------------
+# camera-derived figures: withheld from management by default (EU AI Act)
+# --------------------------------------------------------------------------
+# Every figure the camera analysis produces about a person: the engagement score
+# (Pokamind's face/body engagement metric, the communication-style mass fused from
+# face, voice and body, and a posture/nodding nudge -- translation/engagement.py),
+# "attention" (a copy of it, translation/context.py), the drop/recovery events
+# read off it, and the communication style. They are inferences of interest and
+# attention from biometric data. At a workplace the AI Act forbids that
+# (Art. 5(1)(f), since 2 Feb 2025), and the Commission's guidelines name
+# "attention or engagement" and "boredom" as emotions under any label (C(2025) 5052,
+# paras 240, 248, 255, 263). The one opening for training is results that stay
+# with the trainee and are NOT shared with management (paras 254-255). This page
+# is the management view, so the routes leave all of it out unless
+# EMORI_DASH_CAMERA_FIGURES is on, which is meant only for a robot that does not
+# serve a workplace or a school (a public venue with walk-up visitors, a lab
+# demo). The robot still analyses the camera during a session: that drives its
+# behaviour and is outside this file.
+CAMERA_ENV = "EMORI_DASH_CAMERA_FIGURES"
+CAMERA_EVENT_KINDS = ("attention_drop", "recovery_success")
+# Keys of a window block (window_metrics / summary / compare's a and b) that are
+# camera figures, or the counts and thresholds that exist only to qualify them.
+CAMERA_WINDOW_KEYS = ("n_cycles", "cycles", "avg_engagement", "attention_mean",
+                      "attention_pct", "attention_threshold", "recovery_pct",
+                      "n_attention_drops", "n_recoveries", "attention_drops",
+                      "recoveries")
+# Keys of one session, person or module row that are camera figures.
+CAMERA_ROW_KEYS = ("avg_engagement", "n_engagement", "dominant_style")
+
+
+def camera_figures_shown() -> bool:
+    """Is ``EMORI_DASH_CAMERA_FIGURES`` on? Off unless set to 1/true/yes/on."""
+
+    return os.environ.get(CAMERA_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _without(block: Any, keys) -> Any:
+    return {k: v for k, v in block.items() if k not in keys} if isinstance(block, dict) else block
+
+
+def _withhold_window(block: Any) -> Any:
+    out = _without(block, CAMERA_WINDOW_KEYS)
+    if isinstance(out, dict) and isinstance(out.get("events"), dict):
+        out["events"] = _without(out["events"], CAMERA_EVENT_KINDS)
+    return out
+
+
+def withhold_camera(route: str, payload: Any) -> Any:
+    """``payload``, as route ``route`` computed it, less every camera-derived figure.
+
+    ``route`` is the last part of the API path (``summary``, ``trend``, ``persons``,
+    ``sessions``, ``session``, ``modules``, ``compare``). Anything else, and an
+    error payload, comes back unchanged: heatmap, funnel and status carry no camera
+    figure. The routes call this; the functions above stay the full computation, so
+    the camera mode and the tests of its arithmetic are unchanged.
+    """
+
+    if not isinstance(payload, dict) or "error" in payload:
+        return payload
+    out = dict(payload)
+    if route == "summary":
+        return _withhold_window(out)
+    if route == "compare":
+        for side in ("a", "b"):
+            if side in out:
+                out[side] = _withhold_window(out[side])
+        for side in ("delta", "pct_change"):
+            if side in out:
+                out[side] = _without(out[side], CAMERA_WINDOW_KEYS)
+        if isinstance(out.get("metrics"), list):
+            out["metrics"] = [m for m in out["metrics"] if m not in CAMERA_WINDOW_KEYS]
+        return out
+    if route == "trend":
+        return _without(out, ("engagement", "attention"))
+    if route in ("persons", "sessions", "modules"):
+        if isinstance(out.get(route), list):
+            out[route] = [_without(row, CAMERA_ROW_KEYS) for row in out[route]]
+        if route == "persons" and isinstance(out.get("most_improved"), list):
+            out["most_improved"] = [_without(row, CAMERA_ROW_KEYS)
+                                    for row in out["most_improved"]]
+        return out
+    if route == "session":
+        if "session" in out:
+            out["session"] = _without(out["session"], CAMERA_ROW_KEYS)
+        for key in ("cycles", "cycle_count", "stride"):
+            out.pop(key, None)
+        if isinstance(out.get("events"), list):
+            out["events"] = [e for e in out["events"] if not (
+                isinstance(e, dict) and e.get("kind") in CAMERA_EVENT_KINDS)]
+        return out
+    return payload
+
+
+# --------------------------------------------------------------------------
 # mount
 # --------------------------------------------------------------------------
 def mount(app, *, store, driver=None, addon_status=None,
-          password=None, salt=None, roster_size=None) -> None:
+          password=None, salt=None, roster_size=None, camera_figures=None) -> None:
     """Attach ``/dashboard`` + ``/api/dashboard/*``.
 
     Called from ``server.py`` right beside ``speech_api.mount(...)``.  ``store``
@@ -1640,6 +1770,8 @@ def mount(app, *, store, driver=None, addon_status=None,
     ``password`` / ``salt`` exist for tests — in production both come from the
     environment on every request, so an operator who fixes a typo in the unit
     file and restarts gets the new secret with no other moving parts.
+    ``camera_figures`` likewise: ``None`` reads :func:`camera_figures_shown` per
+    request; a bool pins it.
     """
 
     from fastapi import Request
@@ -1647,6 +1779,12 @@ def mount(app, *, store, driver=None, addon_status=None,
                                    Response)
 
     limiter = LoginLimiter()
+
+    def _camera() -> bool:
+        return camera_figures_shown() if camera_figures is None else bool(camera_figures)
+
+    def _served(route: str, payload: Any) -> Any:
+        return payload if _camera() else withhold_camera(route, payload)
 
     def _password() -> str:
         if password is not None:
@@ -1700,7 +1838,7 @@ def mount(app, *, store, driver=None, addon_status=None,
             return HTMLResponse(dashboard_page.NOT_CONFIGURED_HTML, status_code=503)
         if not _authed(request):
             return HTMLResponse(_login_html(request.query_params.get("e", "")))
-        return HTMLResponse(_dashboard_html())
+        return HTMLResponse(_dashboard_html(camera=_camera()))
 
     @app.post("/dashboard/login")
     async def dashboard_login(request: Request):
@@ -1739,17 +1877,20 @@ def mount(app, *, store, driver=None, addon_status=None,
     @app.get("/api/dashboard/summary")
     def api_summary(request: Request, days: int = DEFAULT_DAYS):
         denied = _api_guard(request)
-        return denied if denied is not None else summary(store, clamp_days(days))
+        return denied if denied is not None else _served(
+            "summary", summary(store, clamp_days(days)))
 
     @app.get("/api/dashboard/trend")
     def api_trend(request: Request, days: int = DEFAULT_DAYS):
         denied = _api_guard(request)
-        return denied if denied is not None else trend(store, clamp_days(days))
+        return denied if denied is not None else _served(
+            "trend", trend(store, clamp_days(days)))
 
     @app.get("/api/dashboard/persons")
     def api_persons(request: Request, days: int = DEFAULT_DAYS):
         denied = _api_guard(request)
-        return denied if denied is not None else persons(store, clamp_days(days))
+        return denied if denied is not None else _served(
+            "persons", persons(store, clamp_days(days), engagement_fallback=_camera()))
 
     @app.get("/api/dashboard/sessions")
     def api_sessions(request: Request, days: int = DEFAULT_DAYS, limit: int = 25,
@@ -1757,7 +1898,8 @@ def mount(app, *, store, driver=None, addon_status=None,
         denied = _api_guard(request)
         if denied is not None:
             return denied
-        return sessions(store, clamp_days(days), limit=limit, offset=offset)
+        return _served("sessions", sessions(store, clamp_days(days), limit=limit,
+                                            offset=offset))
 
     @app.get("/api/dashboard/session/{session_id}")
     def api_session(request: Request, session_id: str):
@@ -1767,7 +1909,7 @@ def mount(app, *, store, driver=None, addon_status=None,
         detail = session_detail(store, session_id)
         if detail is None:
             return JSONResponse({"error": "unknown_session"}, status_code=404)
-        return detail
+        return _served("session", detail)
 
     @app.get("/api/dashboard/status")
     def api_status(request: Request):
@@ -1784,8 +1926,8 @@ def mount(app, *, store, driver=None, addon_status=None,
         if denied is not None:
             return denied
         try:
-            return compare(store, days=days, a_start=a_start, a_end=a_end,
-                           b_start=b_start, b_end=b_end)
+            return _served("compare", compare(store, days=days, a_start=a_start,
+                                              a_end=a_end, b_start=b_start, b_end=b_end))
         except ValueError as e:
             # A malformed explicit range is the ONE place this API refuses rather
             # than degrading: silently answering about a different period than
@@ -1801,7 +1943,8 @@ def mount(app, *, store, driver=None, addon_status=None,
     @app.get("/api/dashboard/modules")
     def api_modules(request: Request, days: int = DEFAULT_DAYS):
         denied = _api_guard(request)
-        return denied if denied is not None else modules(store, clamp_days(days))
+        return denied if denied is not None else _served(
+            "modules", modules(store, clamp_days(days)))
 
     @app.get("/api/dashboard/funnel")
     def api_funnel(request: Request, months: int = FUNNEL_DEFAULT_MONTHS):
@@ -1817,7 +1960,7 @@ def mount(app, *, store, driver=None, addon_status=None,
             return denied
         window = clamp_days(days)
         return Response(
-            content=export_csv(store, window),
+            content=export_csv(store, window, camera=_camera()),
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition":
                      'attachment; filename="%s"' % export_filename(window),
@@ -1883,7 +2026,7 @@ def _login_html(error: str) -> str:
     })
 
 
-def _dashboard_html() -> str:
+def _dashboard_html(*, camera: bool = False) -> str:
     from emori_adapter.hostapp import pages  # noqa: PLC0415
 
     return pages.fill(dashboard_page.DASHBOARD_HTML, {
@@ -1891,4 +2034,5 @@ def _dashboard_html() -> str:
         "__DEFLANG__": pages.script_json("en"),
         "__TARGETS__": pages.script_json(TARGETS),
         "__ATTMIN__": pages.script_json(attention_engaged_min()),
+        "__CAMERA__": pages.script_json(bool(camera)),
     })

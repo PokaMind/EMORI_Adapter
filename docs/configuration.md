@@ -819,6 +819,36 @@ which signs dashboard sessions out). The salt is never shown, rotated or derived
 
 Shipped in `.env.example` as `EMORI_DASH_PASSWORD=`.
 
+### `EMORI_DASH_CAMERA_FIGURES`
+
+```text
+Off unless 1/true/yes/on. Off = no route under /api/dashboard and no part of the
+page serves a figure read off the camera analysis: the engagement score, the
+"attention" share and its target, "engagement recovery" (attention_drop /
+recovery_success), the per-session engagement curve, the communication style, a
+person's trend read off engagement, and the CSV's avg_engagement column.
+Competency scores, completion, uptime, participation, usage and motion stay.
+```
+
+Those figures are inferences of interest and attention from a person's face, voice and
+posture (`translation/engagement.py`). At a workplace or a school the EU AI Act forbids
+that (Art. 5(1)(f), applying since 2 Feb 2025), and the Commission's guidelines on
+prohibited practices name "attention or engagement" of learners and "boredom" of
+employees as emotions under any label (C(2025) 5052, paras 240, 248, 255, 263). A
+role-play training robot may keep them only while they stay with the trainee and are not
+shared with management (paras 254-255), and this dashboard is the management view. So
+leave it off on any robot that trains staff or students; turn it on only where the robot
+serves neither (a public venue with walk-up visitors, a lab demo), and there it is still a
+camera use the visitors must be told about (Art. 50(3)). The robot itself still uses the
+signals during a session to pace the conversation; this setting is about what management
+sees.
+
+The competency the Pokamind scorecard keys `emotional_intelligence` reads "Reading the
+room" ("Llegir el context") on the page and `reading_the_room` in the CSV, and
+`engagement_presence` reads "Presence" / `presence`, as in Pokamind's own scorecard.
+
+Shipped in `.env.example` commented out: absent means off.
+
 ### `EMORI_HEARTBEAT_S`
 
 ```text

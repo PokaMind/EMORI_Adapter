@@ -37,12 +37,12 @@ def _store(tmp_path) -> MetricsStore:
     return MetricsStore(str(tmp_path / "dash.db"), salt=SALT)
 
 
-def _app(store, *, password=PASSWORD, driver=None, addon_status=None):
+def _app(store, *, password=PASSWORD, driver=None, addon_status=None, camera_figures=None):
     from fastapi import FastAPI
 
     app = FastAPI()
     dashboard.mount(app, store=store, driver=driver, addon_status=addon_status,
-                    password=password, salt=SALT)
+                    password=password, salt=SALT, camera_figures=camera_figures)
     return app
 
 
@@ -868,8 +868,10 @@ def test_dashboard_page_is_self_contained_and_bilingual(seeded):
     # blank ships a real explanation instead of
     # a dash, in BOTH languages (which is most of the delta). A bare panel on a
     # management screen is worth four kilobytes. Still one self-contained
-    # document that makes no request to any other origin.
-    assert len(html.encode("utf-8")) < 68 * 1024
+    # document that makes no request to any other origin. 71 KiB since the page
+    # gained the bilingual AI Act note and a scores drill-in in place of the
+    # camera curve it withholds.
+    assert len(html.encode("utf-8")) < 71 * 1024
 
 
 def test_login_page_is_bilingual_and_reports_errors(seeded):
@@ -1075,7 +1077,8 @@ const scan=s=>({nan:(s.match(/NaN/g)||[]).length,
  for(const id of ['tiles','cmptiles','cmpn1','cmpn2','cmpn3','cmpbars','cmpradar',
                   'compradar','compn','funnel','motionfamily','motionoutcome','motionnote',
                   'funnelnote','heat','heatnote','mods','modshead','improved','coach',
-                  'staff','recent','recentnote','presets','chart_engagement'])
+                  'staff','recent','recentnote','presets','chart_engagement',
+                  'staffhead','recenthead','h_tengagement','foot'])
   out.html[id]=nodes[id]?(nodes[id].innerHTML||nodes[id].textContent):'MISSING';
  mod.openPerson(mod.firstPerson());
  out.html.personradar=node('dchart').innerHTML;
@@ -1094,18 +1097,20 @@ _EXPORTS = ("\nmodule.exports={refresh,renderAll,radar,openPerson,openDetail,"
             ".session_id};\n")
 
 
-def _api_json(store, *, days=30, roster=12, bad_range=False) -> dict:
+def _api_json(store, *, days=30, roster=12, bad_range=False, camera=True) -> dict:
     """The fixtures are the ROUTES' OWN output, not hand-written JSON.
 
     Hand-written fixtures drift from the API and then prove nothing; these come
     out of the same functions the handlers call, so a shape change on either
-    side fails here.
+    side fails here. ``camera=False`` passes each through
+    ``dashboard.withhold_camera`` exactly as the routes do by default.
     """
 
     payload = {
         "/api/dashboard/summary": dashboard.summary(store, days),
         "/api/dashboard/trend": dashboard.trend(store, days),
-        "/api/dashboard/persons": dashboard.persons(store, days),
+        "/api/dashboard/persons": dashboard.persons(store, days,
+                                                    engagement_fallback=camera),
         "/api/dashboard/sessions": dashboard.sessions(store, days, limit=25),
         "/api/dashboard/status": dashboard.status(store),
         "/api/dashboard/heatmap": dashboard.heatmap(store, days),
@@ -1122,10 +1127,20 @@ def _api_json(store, *, days=30, roster=12, bad_range=False) -> dict:
         detail = dashboard.session_detail(store, row["session_id"])
         if detail is not None:
             payload["/api/dashboard/session/" + row["session_id"]] = detail
+    if not camera:
+        payload = {path: dashboard.withhold_camera(path.split("/")[3], value)
+                   for path, value in payload.items()}
     return payload
 
 
-def _render(tmp_path, fixtures: dict) -> dict:
+def _render(tmp_path, fixtures: dict, *, camera: bool = True) -> dict:
+    """Run the page under node. ``camera`` is the ``__CAMERA__`` the page is served with.
+
+    The tests written before camera figures were withheld exercise the camera mode
+    (a robot serving no workplace); ``camera=False`` with ``_api_json(...,
+    camera=False)`` is the page a workplace manager gets.
+    """
+
     script = tmp_path / "dash.js"
     script.write_text(
         dashboard_page.DASHBOARD_JS
@@ -1133,6 +1148,7 @@ def _render(tmp_path, fixtures: dict) -> dict:
         .replace("__DEFLANG__", json.dumps("en"))
         .replace("__TARGETS__", json.dumps(dashboard.TARGETS))
         .replace("__ATTMIN__", json.dumps(dashboard.attention_engaged_min()))
+        .replace("__CAMERA__", json.dumps(camera))
         + _EXPORTS, encoding="utf-8")
     harness = tmp_path / "harness.js"
     harness.write_text(_HARNESS, encoding="utf-8")
@@ -1761,3 +1777,164 @@ def test_the_page_says_nothing_when_there_is_nothing_to_count(tmp_path):
     assert report["html"]["motionnote"] == "" and "class=hint" in report["html"]["motionfamily"]
     assert "interrupted" not in report["html"]["sessionmotion"]
     store.close()
+
+
+# --------------------------------------------------------------------------
+# EU AI Act: camera-derived figures stay off the management view by default
+# --------------------------------------------------------------------------
+# The engagement score and "attention" are read from the face, voice and posture,
+# and the Commission counts "attention or engagement" as emotions (Art. 5(1)(f),
+# guidelines C(2025) 5052 paras 240, 248, 255). At a workplace the one way to
+# keep them in a training robot is to keep them from management, so by default
+# no route serves one, under any key, and the page draws no block for one.
+_CAMERA_KEYS = (set(dashboard.CAMERA_WINDOW_KEYS) | set(dashboard.CAMERA_ROW_KEYS)
+                | set(dashboard.CAMERA_EVENT_KINDS) | {"engagement", "attention"})
+
+
+def _all_keys(value) -> set:
+    """Every dict key anywhere inside ``value``, except the targets (constants)."""
+
+    found: set = set()
+    if isinstance(value, dict):
+        for key, inner in value.items():
+            if key == "targets":
+                continue
+            found.add(key)
+            found |= _all_keys(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            found |= _all_keys(inner)
+    return found
+
+
+def _camera_paths(client) -> list:
+    newest = client.get("/api/dashboard/sessions?days=90").json()["sessions"]
+    b1 = [s for s in newest if s["session_id"] == "b1"]
+    assert b1, "the fixture's session with attention events"
+    return ["summary?days=90", "trend?days=90", "persons?days=90", "sessions?days=90",
+            "session/b1", "modules?days=90", "compare?days=30"]
+
+
+def test_by_default_no_route_serves_a_camera_derived_figure(live_store, monkeypatch):
+    monkeypatch.delenv(dashboard.CAMERA_ENV, raising=False)
+    client = _client(live_store)
+    _login(client)
+    for path in _camera_paths(client):
+        body = client.get("/api/dashboard/" + path).json()
+        leaked = _all_keys(body) & _CAMERA_KEYS
+        assert not leaked, (path, sorted(leaked))
+    detail = client.get("/api/dashboard/session/b1").json()
+    assert "cycles" not in detail
+    assert not [e for e in detail["events"] if e["kind"] in dashboard.CAMERA_EVENT_KINDS]
+    # What stays is everything that is not read off a person's face or voice.
+    summary = client.get("/api/dashboard/summary?days=90").json()
+    assert summary["completion_pct"] is not None and summary["uptime_pct"] is not None
+    assert summary["competency"]["emotional_intelligence"] is not None
+    assert summary["addon_events"] == {"mode_a": 1}
+    compare = client.get("/api/dashboard/compare?days=30").json()
+    assert "avg_engagement" not in compare["metrics"]
+    assert "completion_pct" in compare["metrics"]
+
+
+def test_by_default_a_person_trend_is_never_read_off_the_camera(live_store, monkeypatch):
+    monkeypatch.delenv(dashboard.CAMERA_ENV, raising=False)
+    client = _client(live_store)
+    _login(client)
+    rows = {p["person_code"]: p
+            for p in client.get("/api/dashboard/persons?days=90").json()["persons"]}
+    few = [p for p in rows.values() if p["scored_sessions"] < 2]
+    assert few, "the fixture has people with fewer than two scored sessions"
+    for p in few:
+        assert p["trend"] == "" and p["trend_slope"] is None, p
+    many = [p for p in rows.values() if p["scored_sessions"] >= 2]
+    assert many and all(p["trend"] == "improving" for p in many)
+
+
+def test_the_export_leaves_the_camera_column_out_by_default(live_store, monkeypatch):
+    monkeypatch.delenv(dashboard.CAMERA_ENV, raising=False)
+    client = _client(live_store)
+    _login(client)
+    header = client.get("/api/dashboard/export.csv?days=90").text.lstrip("﻿")
+    header = header.splitlines()[0].split(",")
+    assert header == dashboard.export_columns(camera=False)
+    assert "avg_engagement" not in header and "reading_the_room" in header
+    assert not any("emotion" in name for name in header)
+
+
+def test_the_camera_figures_come_back_only_when_switched_on(live_store, monkeypatch):
+    monkeypatch.setenv(dashboard.CAMERA_ENV, "1")
+    client = _client(live_store)
+    _login(client)
+    assert "attention_pct" in client.get("/api/dashboard/summary?days=90").json()
+    assert "engagement" in client.get("/api/dashboard/trend?days=90").json()
+    assert "cycles" in client.get("/api/dashboard/session/b1").json()
+    header = client.get("/api/dashboard/export.csv?days=90").text.lstrip("﻿")
+    assert "avg_engagement" in header.splitlines()[0].split(",")
+    assert "const CAMERA=true;" in client.get("/dashboard").text
+    # Pinned off by the caller, whatever the environment says.
+    pinned = _client(live_store, camera_figures=False)
+    _login(pinned)
+    assert "attention_pct" not in pinned.get("/api/dashboard/summary?days=90").json()
+    assert "const CAMERA=false;" in pinned.get("/dashboard").text
+
+
+def test_the_switch_reads_only_an_explicit_yes(monkeypatch):
+    for value, expected in (("", False), ("0", False), ("false", False), ("no", False),
+                            ("1", True), ("true", True), ("ON", True), (" yes ", True)):
+        monkeypatch.setenv(dashboard.CAMERA_ENV, value)
+        assert dashboard.camera_figures_shown() is expected, value
+    monkeypatch.delenv(dashboard.CAMERA_ENV)
+    assert dashboard.camera_figures_shown() is False
+
+
+def test_withholding_leaves_other_payloads_alone():
+    for route in ("heatmap", "funnel", "status"):
+        payload = {"grid": [[1]], "targets": {"attention": 80.0}}
+        assert dashboard.withhold_camera(route, payload) is payload
+    error = {"error": "bad_range"}
+    assert dashboard.withhold_camera("compare", error) is error
+    assert dashboard.withhold_camera("summary", None) is None
+
+
+def test_no_chart_or_table_label_names_an_emotion():
+    """Both languages. The one sentence allowed to say "emotions" is the legal note."""
+
+    keys = set(re.findall(r'(\w+):"[^"]*(?:[Ee]moti|[Ee]moci)', dashboard_page._STRINGS_JS))
+    assert keys == {"camera_note"}, keys
+    assert 's_emotional_intelligence:"Reading the room"' in dashboard_page._STRINGS_JS
+    assert 's_emotional_intelligence:"Llegir el context"' in dashboard_page._STRINGS_JS
+
+
+@node
+def test_the_workplace_page_draws_no_camera_block(tmp_path, live_store):
+    report = _render(tmp_path, _api_json(live_store, camera=False), camera=False)
+    _clean(report)
+    html = report["html"]
+    for label in ("Attention", "Engagement recovery", "Avg engagement"):
+        assert label not in html["tiles"] and label not in html["cmptiles"], label
+    assert "Completion" in html["tiles"] and "Uptime" in html["tiles"]
+    for head in ("modshead", "staffhead", "recenthead"):
+        assert "Engagement" not in html[head], head
+    # Header and body agree on the width, one column narrower than the camera mode.
+    assert html["modshead"].count("<th>") == 6
+    assert html["mods"].split("</tr>")[0].count("<td") == 6
+    assert html["staffhead"].count("<th>") == 7
+    assert html["staff"].split("</tr>")[0].count("<td") == 7
+    assert html["recenthead"].count("<th>") == 7
+    assert html["recent"].split("</tr>")[0].count("<td") == 7
+    # The daily chart is the competency line alone, and says so.
+    assert html["h_tengagement"] == "Average competency score per day"
+    assert html["chart_engagement"].count("<polyline") + \
+        html["chart_engagement"].count("<circle") >= 1
+    assert "#7FA1D4" not in html["chart_engagement"]
+    # The session drill-in shows that session's scores, not a camera curve.
+    assert "Competency scores for this session" in html["sessioncurve"]
+    assert "<polygon" in html["sessioncurve"]
+    # A person with one scored session has no trend to claim.
+    assert "—" in html["staff"]
+    # The page says why the camera figures are not there.
+    assert "EU AI Act" in html["foot"]
+    # And the radar names the competency the way Pokamind does.
+    assert "Reading the room" in html["compradar"]
+    for value in html.values():
+        assert "Emotion" not in value

@@ -561,8 +561,12 @@ def test_export_has_one_row_per_session_and_the_documented_columns(two_periods):
     assert rows[0][:9] == ["session_id", "started_at", "person_code", "kind", "lang",
                            "module", "duration_s", "avg_engagement", "status"]
     # end_reason is appended AFTER the six competencies so the score columns a
-    # review workbook addresses by position never move.
-    assert rows[0][9:] == list(dashboard.COMPETENCIES) + ["end_reason"]
+    # review workbook addresses by position never move. Two competency headers
+    # are Pokamind's plain words, so no column of a staff file names an emotion.
+    assert rows[0][9:] == ["communication_clarity", "presence", "reading_the_room",
+                           "reasoning_quality", "technique_application", "adaptability",
+                           "end_reason"]
+    assert not any("emotion" in name for name in rows[0])
     assert len(rows) == 1 + 5           # header + the fixture's five sessions
 
     by_id = {row[0]: row for row in rows[1:]}
