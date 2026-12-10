@@ -1302,21 +1302,22 @@ class SessionTracker:
         """
         avg = sum(self._eng) / len(self._eng) if self._eng else None
         measured = self._styles.most_common(1)[0][0] if self._styles else None
-        dominant = measured or "neutral"
+        # Exactly the old expression (not ``measured or "neutral"``): the stored dict and
+        # text must not move by a character, whatever key the counter holds.
+        dominant = measured if self._styles else "neutral"
         lang = (self.info.lang if self.info else "en") or "en"
         lang = lang if lang in _SUMMARY_TEXT else "en"
-        text = summary_sentences(lang, measured, avg)
         out = {
             "session": self.info,
             "avg_engagement": avg,
             "dominant_style": dominant,
             "cycles": self.cycles,
             "utterances": self.utterances,
-            "summary": text.stored,
+            "summary": _stored_summary(lang, avg, dominant),
             "lang": lang,
         }
         if spoken:
-            out["spoken_summary"] = text.spoken_text
+            out["spoken_summary"] = summary_sentences(lang, measured, avg).spoken_text
         return out
 
 

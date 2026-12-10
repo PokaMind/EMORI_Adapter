@@ -178,6 +178,19 @@ def test_tracker_finish_returns_the_same_dict_it_always_did():
     assert tracker.info is None
 
 
+def test_tracker_finish_keeps_the_old_dominant_style_for_any_key():
+    """The old expression, not ``measured or "neutral"``: a falsy key is stored as it was."""
+
+    tracker = drv.SessionTracker()
+    tracker.start(drv.SessionInfo(session_id="s", person_id="p", lang="en"))
+    tracker.add(_signals(0.5, ""))
+    preview = tracker.preview()
+    out = tracker.finish()
+    assert out["dominant_style"] == ""
+    assert out["summary"] == _legacy_stored("en", 0.5, "")
+    assert preview["spoken_summary"] == drv.summary_sentences("en", None).spoken_text
+
+
 def test_an_unmeasured_session_speaks_the_generic_phrase_not_neutral():
     tracker = drv.SessionTracker()
     tracker.start(drv.SessionInfo(session_id="s", person_id="p", lang="ca"))
