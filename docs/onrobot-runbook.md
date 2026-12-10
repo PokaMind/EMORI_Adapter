@@ -210,7 +210,8 @@ when it starts: on a robot that was already running they take effect at the next
 ```bash
 # 95
 grep 'Max realtime priority' /proc/$(pgrep -u pollen -x pipewire)/limits
-# FF 88 for the server and pipewire-pulse, FF 83 for pw-loopback
+# FF on every line: 88 for the PipeWire server, the priority its own config asks for
+# (83 by default) for pipewire-pulse and pw-loopback. TS on any line is the finding
 ps -L -o tid=,cls=,rtprio=,comm= \
   -p "$(pgrep -d, -u pollen -x 'pipewire|pipewire-pulse|pw-loopback')" | grep data-loop
 # "promoted <tid> AudioOutputDevi pid=<pid> was-policy=0 -> FIFO 70", once per thread
