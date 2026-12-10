@@ -50,13 +50,15 @@ pgrep -f "Xvfb $DISP" >/dev/null || (Xvfb "$DISP" -screen 0 1280x800x24 -noliste
 # portal, so Chromium's PipeWire camera path fails ("Failed to get a proxy for the
 # portal") and the preview stays BLACK instead of falling back to V4L2/ReachyCam.
 # (This replaces the manual chrome://flags step.)
+# BackForwardCache is off too: it can keep a finished session page, with its Pokamind frame,
+# alive in memory for ten minutes after the kiosk goes home, and the kiosk never goes back.
 exec "$CHROME" \
   --kiosk --start-fullscreen --no-first-run --noerrdialogs --disable-infobars \
   --password-store=basic \
   --use-fake-ui-for-media-stream \
   --autoplay-policy=no-user-gesture-required \
   --use-gl=angle --use-angle=swiftshader --disable-gpu-compositing \
-  --disable-features=PipeWireCamera,WebRtcPipeWireCapturer,WebRtcPipeWireCamera \
+  --disable-features=PipeWireCamera,WebRtcPipeWireCapturer,WebRtcPipeWireCamera,BackForwardCache \
   --host-resolver-rules="MAP localhost 127.0.0.1" \
   --remote-allow-origins=* \
   --remote-debugging-port="${EMORI_KIOSK_CDP_PORT:-9222}" \
