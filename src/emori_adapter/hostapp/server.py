@@ -113,6 +113,7 @@ from emori_adapter.sources.websocket import (
     AI_UTTERANCE_EVENT,
     ANALYSIS_EVENT,
     COMPLETED_EVENT,
+    END_PROGRESS_EVENT,
     TTS_ENDED_EVENT,
     TURN_ARMED_EVENT,
     TURN_REJECTED_EVENT,
@@ -1193,6 +1194,12 @@ def _build_app(overrides: dict | None = None):
                         fiware_factory=fiware_factory, default_lang=lang_state.current(),
                         behavior_config=bcfg, translation_config=tcfg,
                         gesture_enabled=gesture_enabled, voice=voice_link)
+    # EMORI_EARLY_SUMMARY (default off; the driver reads it): the ending is spoken from
+    # pre-rendered sentences as soon as the frame acknowledges it. Every route below that
+    # changes with it asks this one value, so the flag off is the previous kiosk exactly.
+    if "early_summary" in ov:
+        driver.early_summary = bool(ov["early_summary"])
+    early_summary = bool(getattr(driver, "early_summary", False))
     # One capture source, two states that need it at incompatible levels: a training
     # session hears a person standing a metre away, an idle robot must not read room
     # tone as speech (measured numbers in mic_profile.py). Every
@@ -1679,6 +1686,17 @@ def _build_app(overrides: dict | None = None):
         tracker = getattr(driver, "tracker", None)
         return bool(tracker is not None and tracker.active and tracker.exchanged)
 
+    def _tts_speaker_free() -> bool:
+        # EMORI_EARLY_SUMMARY's speaker rule, for /api/tts ONLY: as above, except that the
+        # robot's own voice may speak once the frame has ACKNOWLEDGED the end (its
+        # end-progress 'received': the roleplay has stopped and Pokamind is finalizing).
+        # A predicate of its own, because _live_session_owns_the_speaker is also
+        # glue.live_session, and the add-ons must keep reading "a session is live" until
+        # the finalize.
+        if not _live_session_owns_the_speaker():
+            return True
+        return getattr(driver, "end_acked_at", None) is not None
+
     def _session_boot_progress():
         # An opening/warmup lifecycle stage arrived from the kiosk: the session
         # is provably booting (a cold server can take 30 s or more to warm up).
@@ -1687,10 +1705,21 @@ def _build_app(overrides: dict | None = None):
         if driver.tracker.active:
             driver.touch()
 
-    speech_api.mount(app, tts=tts, stt=stt,
-                     session_active=_live_session_owns_the_speaker,
-                     on_boot_progress=_session_boot_progress,
-                     on_reprompt_stage=getattr(watchdog_ticker, "on_reprompt_stage", None))
+    if early_summary:
+        # The boot warm-up also renders the ending's sentences, and it stops for good the
+        # moment a session is MINTED (not only once it has exchanged): its Piper CPU must
+        # never compete with a session booting on the same four cores.
+        speech_api.mount(app, tts=tts, stt=stt,
+                         session_active=lambda: not _tts_speaker_free(),
+                         on_boot_progress=_session_boot_progress,
+                         on_reprompt_stage=getattr(watchdog_ticker, "on_reprompt_stage", None),
+                         warm_busy=lambda: bool(getattr(driver.tracker, "active", False)),
+                         cache_only_reads=True)
+    else:
+        speech_api.mount(app, tts=tts, stt=stt,
+                         session_active=_live_session_owns_the_speaker,
+                         on_boot_progress=_session_boot_progress,
+                         on_reprompt_stage=getattr(watchdog_ticker, "on_reprompt_stage", None))
 
     # The ros4hri skill facade's ONLY way to move the robot: it never POSTs the daemon,
     # so the single-writer rule holds and every trap RobotPlayer closes stays closed.
@@ -2097,7 +2126,27 @@ def _build_app(overrides: dict | None = None):
             # invisible).
             log.warning("pending-cmd served %r (wanted=%s)", cmd,
                         ",".join(sorted(wanted)) if wanted else "any")
-        return {"cmd": cmd, "tt_rev": tt_store.snapshot()["rev"]}
+        out = {"cmd": cmd, "tt_rev": tt_store.snapshot()["rev"]}
+        if cmd == "home" and early_summary:
+            out.update(_home_summary())
+        return out
+
+    def _home_summary() -> dict:
+        """EMORI_EARLY_SUMMARY: what a page sent home should say, from the last finalize.
+
+        ``spoken`` says the page already spoke this ending (the frame acknowledged it);
+        otherwise ``ack`` + ``summary`` are the pre-rendered line it speaks on the way home.
+        A session that exchanged nothing has no summary to give: the page keeps its own
+        completion line.
+        """
+
+        last = getattr(driver, "_last_finalized", None)
+        stats = last[3] if last else {}
+        talked = bool(stats.get("cycles") or stats.get("utterances"))
+        return {"summary": (stats.get("spoken_summary") or "") if talked else "",
+                "ack": (stats.get("ending_ack") or "") if talked else "",
+                "lang": stats.get("lang") or "",
+                "spoken": bool(stats.get("ending_spoken"))}
 
     @app.get("/api/tt-overrides")
     def tt_overrides_read():
@@ -2121,6 +2170,8 @@ def _build_app(overrides: dict | None = None):
         t = payload.get("type")
         if not isinstance(t, str) or not t.startswith("pokamind_"):
             return {"ok": True, "ignored": str(t)}
+        if early_summary:
+            driver.note_frame_message()
         stamped = driver.stamp(payload)
         if t == AI_UTTERANCE_EVENT:
             # The driver plans this sentence's motion FIRST and stamps the family it
@@ -2146,6 +2197,10 @@ def _build_app(overrides: dict | None = None):
             return driver.on_turn_rejected(stamped)
         if t == USER_SPEAKING_EVENT:
             return driver.on_user_speaking_activity(stamped)
+        if t == END_PROGRESS_EVENT and early_summary:
+            # The frame acknowledged the end ('received'): the answer carries the ack and
+            # the summary the page speaks now, while Pokamind finalizes.
+            return driver.on_end_progress(stamped)
         if t == COMPLETED_EVENT:
             _maybe_capture_results(json.dumps(stamped))
             # The page owns this ending: its finish() speaks the summary carried in the
@@ -2165,12 +2220,18 @@ def _build_app(overrides: dict | None = None):
                 except Exception as e:  # noqa: BLE001 - email failure never blocks the kiosk
                     log.warning("session-end hook failed: %s", e)
             summary = stats.get("summary", "")
-            return {"ok": True, "completed": True, "summary": summary,
-                    "summary_tts_url": f"/api/tts?lang={stats.get('lang', 'en')}"
-                                       f"&text={quote(summary, safe='')}",
-                    "next_url": "/",
-                    "avg_engagement": stats.get("avg_engagement"),
-                    "dominant_style": stats.get("dominant_style")}
+            out = {"ok": True, "completed": True, "summary": summary,
+                   "summary_tts_url": f"/api/tts?lang={stats.get('lang', 'en')}"
+                                      f"&text={quote(summary, safe='')}",
+                   "next_url": "/",
+                   "avg_engagement": stats.get("avg_engagement"),
+                   "dominant_style": stats.get("dominant_style")}
+            if early_summary:
+                # What the page SAYS (pre-rendered sentences, in the summary's own
+                # language); `summary` stays the stored text the email carries.
+                out["spoken_summary"] = stats.get("spoken_summary") or ""
+                out["lang"] = stats.get("lang") or "en"
+            return out
         return {"ok": True, "relayed": t}
 
     @app.post("/api/voice-cover")
@@ -2427,7 +2488,10 @@ def _build_app(overrides: dict | None = None):
         # by this page's first poll 250 ms from now and send the session that just started
         # straight back to the badge screen.  The page it was meant for is already gone.
         home_pending.clear()
-        return _page(pages.SESSION_HTML, info.lang, extra={
+        # EMORI_EARLY_SUMMARY serves the page's early-ending variant; off, the page is the
+        # one it has always been, byte for byte.
+        template = pages.SESSION_HTML_EARLY_SUMMARY if early_summary else pages.SESSION_HTML
+        return _page(template, info.lang, extra={
             "__DEMO_STYLES__": pages.script_json(list(COMM_STYLES)),
             # A: the confirmation the LANDING page does not hold itself back to speak.
             # It is rendered HERE because this document survives the navigation the
