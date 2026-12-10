@@ -1498,6 +1498,33 @@ After changing it: sudo systemctl restart emori-voice-delay emori-hostapp.
 
 Shipped in `.env.example` as `#EMORI_VOICE_DELAY_MS=0` (commented out: the code default is off).
 
+### `EMORI_AUDIO_RT_WATCH`
+
+```text
+On by default. emori-kiosk-audio-rt.service (deploy/robot/audio-rt-watch.py) moves the kiosk
+browser's audio threads to SCHED_FIFO 70: AudioOutputDevi (one per audio output, a new one every
+few seconds of a session) and threaded-ml (the hand-off to PipeWire). Chromium leaves them at
+normal priority, and under a busy CPU they then miss their deadline: the voice breaks up. About
+once a second it reads the kiosk unit's thread list and the name of each new thread; each move is
+one journal line with the policy the thread had (0 normal). A thread already real-time is left
+alone, and no other thread or process is touched. It runs as the kiosk's user with CAP_SYS_NICE
+only, and costs well under 1% of a core.
+
+0 (or false, no, off) turns it off: the watcher then exits at start. After changing it:
+sudo systemctl restart emori-kiosk-audio-rt. A deploy enables it again, so the setting, not
+systemctl disable, is the lasting switch.
+
+The rest of real-time audio has no setting. install.sh installs the limits that let PipeWire,
+pipewire-pulse, the voice delay and the hub raise their own audio threads (SCHED_FIFO 88 for the
+server, 83 for a client): deploy/robot/emori-audio-rt.conf as a drop-in for user@1000.service,
+LimitRTPRIO in the kiosk and voice-delay units, and rtprio/nice ulimits in the hub's compose
+file. The user manager reads its limits when it starts, so a robot that was already running gets
+them at its next boot; the hub's at its next restart. readycheck's audio_realtime gate WARNs
+when PipeWire's or the kiosk's audio threads are not real-time.
+```
+
+Shipped in `.env.example` as `#EMORI_AUDIO_RT_WATCH=1` (commented out: the code default is on).
+
 ### `EMORI_MOTION_SYNC`
 
 ```text

@@ -9,6 +9,10 @@ Before=emori-kiosk.service
 User=pollen
 # The same user PipeWire that the kiosk and the hostapp reach.
 Environment=XDG_RUNTIME_DIR=/run/user/1000
+# Real-time audio (see emori-audio-rt.conf): lets pw-loopback raise its own audio thread.
+LimitRTPRIO=95
+LimitNICE=-19
+LimitMEMLOCK=64M
 ExecStart=/opt/emori/deploy/robot/voice-delay.sh
 Restart=on-failure
 RestartSec=3
