@@ -1340,3 +1340,52 @@ if(demo){
 // message from a cross-origin frame is allowed to interrupt (hushCover above).
 if(START_LINE) say(START_LINE,()=>coverHold(false),coverAudible);
 </script></body></html>"""
+
+
+# --- Flag-gated variants of the two badge pages ---------------------------------------
+#
+# The badge-scan changes below are being proven on test robots, each behind its own env
+# flag that ships OFF (docs/configuration.md). With every flag off VOICE_HTML and
+# IDENTIFY_HTML are served exactly as written above, not one byte different: the golden
+# landing pages, and every test that reads these templates or runs _QR_SCAN_JS under
+# node, cannot tell the flags exist. So a flag adds no ``__TOKEN__`` to a template. It
+# EDITS the template through anchored ``(old, new)`` pairs, and ``with_edits`` refuses an
+# anchor that is missing or appears twice: a template change that moves an anchor fails
+# the flag's own tests instead of serving a page with a flag half applied.
+
+
+def with_edits(template: str, edits) -> str:
+    """``template`` with each ``(old, new)`` of ``edits`` applied, in order, exactly once.
+
+    Raises ``ValueError`` when an ``old`` is not in the template exactly once.
+    """
+
+    for old, new in edits:
+        found = template.count(old)
+        if found != 1:
+            raise ValueError(f"page edit anchor found {found} times: {old[:60]!r}")
+        template = template.replace(old, new)
+    return template
+
+
+# EMORI_LANG_EPOCH, the kiosk landing only. The page says which language it was rendered
+# in, so the server can hold back a language reload queued before this page existed (it
+# is already in the new language; reloading it mid-scan lost a badge that had just been
+# read). And a reload is a navigation: the page marks itself as leaving before it goes, so
+# a qr-frame reply or a claim still in flight cannot start a badge on a document that is
+# about to disappear.
+_LANG_EPOCH_EDITS = (
+    ("'&page='+pageId);", "'&page='+pageId+'&lang_epoch='+encodeURIComponent(LANG));"),
+    ("if(d.cmd==='reload'){ stopSpeech();",
+     "if(d.cmd==='reload'){ navigating=true; phase='reload'; stopSpeech();"),
+)
+
+
+def kiosk_landing_template(*, lang_epoch: bool = False) -> str:
+    """VOICE_HTML with the badge-page flags that are on; VOICE_HTML itself with none."""
+
+    edits: tuple = ()
+    if lang_epoch:
+        edits += _LANG_EPOCH_EDITS
+    return with_edits(VOICE_HTML, edits) if edits else VOICE_HTML
+

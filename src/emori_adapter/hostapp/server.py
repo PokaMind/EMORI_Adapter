@@ -201,6 +201,22 @@ _SAFE_STATUS_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _QR_SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,220}-rqh-[0-9a-f]{32}\Z")
 
 
+class _LanguageReload(str):
+    """``reload`` as the language switch queues it, with EMORI_LANG_EPOCH=1.
+
+    Equal to :data:`PAGE_RELOAD_CMD` everywhere (the slot, the verb filters, the JSON a page
+    reads), and still ITSELF when it comes back out of the driver's single slot. That is
+    how ``pending_cmd`` tells a language reload from the other reasons a landing page is
+    told to reload -- a start asked for from outside, the ROS ``reload`` command -- which
+    must always reach the page, whatever language it is in.
+    """
+
+    __slots__ = ()
+
+
+LANG_RELOAD_CMD = _LanguageReload(PAGE_RELOAD_CMD)
+
+
 def _decoded_qr_payload(value: object) -> str | None:
     """Accept only one small printable QR value without coercing arbitrary JSON.
 
@@ -1463,6 +1479,10 @@ def _build_app(overrides: dict | None = None):
         if "scan_greeting" in ov
         else os.environ.get("EMORI_SCAN_GREETING", "0") == "1"
     )
+    # A badge-page change being proven on test robots, off by default
+    # (docs/configuration.md). Off, the landing page and the language reload are exactly
+    # what they were.
+    lang_epoch_on = os.environ.get("EMORI_LANG_EPOCH", "0") == "1"
 
     # Sessions minted via SSO but whose /session page hasn't loaded yet.
     pending: dict[str, SessionInfo] = {}
@@ -1522,7 +1542,9 @@ def _build_app(overrides: dict | None = None):
         driver.default_lang = target
         # The landing page is rendered in the OLD language and has no other way to find
         # out. It polls for exactly this verb (pages.VOICE_HTML) and reloads itself.
-        driver.enqueue_cmd(PAGE_RELOAD_CMD)
+        # With EMORI_LANG_EPOCH the verb says it is a language reload, so a page rendered
+        # after the switch, already in the new language, is not reloaded by it.
+        driver.enqueue_cmd(LANG_RELOAD_CMD if lang_epoch_on else PAGE_RELOAD_CMD)
         log.warning("kiosk language %s -> %s (%s)", previous, target,
                     reason or "idle double-turn gesture")
         line = _LANG_TOGGLE_LINES.get(target, "")
@@ -2060,7 +2082,7 @@ def _build_app(overrides: dict | None = None):
         return Response(content=badge_cue_wav, media_type="audio/wav")
 
     @app.get("/api/pending-cmd")
-    def pending_cmd(verbs: str = "", phase: str = "", page: str = ""):
+    def pending_cmd(verbs: str = "", phase: str = "", page: str = "", lang_epoch: str = ""):
         # The kiosk /session page polls this and relays any queued command into the
         # Pokamind iframe. Commands are enqueued adapter-side by the gesture sensor
         # (head-tilt -> begin/end) and the walk-away watchdog. Single-slot, drain-on-read.
@@ -2081,6 +2103,19 @@ def _build_app(overrides: dict | None = None):
                 driver.pop_cmd(only=frozenset({PAGE_RELOAD_CMD}))
         wanted = frozenset(verb for verb in verbs.split(",") if verb) or None
         cmd = driver.pop_cmd(only=wanted)
+        # EMORI_LANG_EPOCH: the landing page says which language it was rendered in. A
+        # language reload queued while no landing page was open (the switch came during a
+        # session's summary) is then found by the NEXT landing page, which was rendered
+        # after the switch and is already in the new language: reloading it gains nothing
+        # and has thrown away a badge it had just read. The language is the epoch, so a
+        # restart or a there-and-back switch cannot make a stale page look current. A
+        # start waiting in the slot still needs its reload, whatever the language.
+        if (lang_epoch_on and lang_epoch and isinstance(cmd, _LanguageReload)
+                and lang_epoch == lang_state.current()
+                and not app.state.start_slot.waiting()):
+            log.info("pending-cmd: dropped a language reload the landing page does not"
+                     " need (it is already in %s)", lang_epoch)
+            cmd = None
         # `home` is STICKY, unlike the single-slot begin/end verbs, and it OUTRANKS a
         # queued one.  Sticky because it is the only way a page learns its session died
         # robot-side, so one dropped poll (a stalled CM4 renderer, a lost response) would
@@ -2356,6 +2391,23 @@ def _build_app(overrides: dict | None = None):
             **(extra or {}),
         })
 
+    def _badge_template(build: Callable[..., str], base: str, **flags: bool) -> str:
+        """A badge page with the flags that are on; ``base`` itself when none is.
+
+        An edit that no longer applies is a bug the flag's own tests catch; on a robot it
+        costs the flags, never the kiosk.
+        """
+
+        try:
+            return build(**flags)
+        except ValueError:
+            log.warning("badge page flags could not be applied; serving the page without them",
+                        exc_info=True)
+            return base
+
+    voice_template = _badge_template(pages.kiosk_landing_template, pages.VOICE_HTML,
+                                     lang_epoch=lang_epoch_on)
+
     @app.get("/", response_class=HTMLResponse)
     def voice_page():  # kiosk landing = verbal topic selection (screenless, no picker)
         # Only onto a free robot: a target left over from a start that lost the race to a
@@ -2369,7 +2421,7 @@ def _build_app(overrides: dict | None = None):
         if waiting is not None:
             return RedirectResponse(waiting, status_code=302)
         menu, tuning = _menu_for()
-        return _page(pages.VOICE_HTML, extra={
+        return _page(voice_template, extra={
             # C: warm DNS+TLS to Pokamind while the visitor is still choosing.
             "__PRECONNECT__": _preconnect_links(site_runtime.app_origin()),
             "__PROMPT__": pages.script_json(menu.prompt),

@@ -1230,6 +1230,23 @@ to be re-languaged in the field with no screen and no shell.
 
 Shipped in `.env.example` as `EMORI_LANG_TOGGLE=0`, `#EMORI_LANG_TOGGLE_WINDOW_S=2.5`.
 
+### `EMORI_LANG_EPOCH`
+
+```text
+A language switch (the toggle above, or the admin page) queues a `reload` for the landing
+page. Switched while the kiosk was on /session, the verb waited, and the NEXT landing page
+-- rendered after the switch, already in the new language -- reloaded for nothing,
+measured once in the middle of reading a badge (about 8 s lost). With 1 the landing page
+sends the language it was rendered in with its poll (`lang_epoch`), and the server serves
+a language reload only to a page whose language is not the kiosk's now; a stale one is
+dropped. A reload for any other reason (a start asked for from outside, the ROS `reload`
+command) is served as before, and so is any reload while a start is waiting. The page
+also marks itself as navigating before it reloads, so a badge read in that instant is
+not started on a page that is going away. Default 0 (off). Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_LANG_EPOCH=0` (commented out: the code default applies).
+
 ### `EMORI_PLAY_TARGET`
 
 ```text
