@@ -220,6 +220,32 @@ class PiperEngine:
         key = hashlib.sha1(f"{lang}|{text}".encode("utf-8")).hexdigest()[:24]
         return os.path.join(self.cache_dir, f"{key}.wav")
 
+    def has_cached(self, text: str, lang: str = "en") -> bool:
+        """Can ``text`` be answered from the cache alone (whole, or every sentence)?"""
+
+        if os.path.exists(self._cached(text, lang)):
+            return True
+        parts = sentences(text)
+        return bool(parts) and all(os.path.exists(self._cached(p, lang)) for p in parts)
+
+    def cached_path(self, text: str, lang: str = "en") -> Optional[str]:
+        """``text`` from the cache, joining its cached sentences; None rather than synthesize.
+
+        The ``cache_only`` answer: at the end of a session a fresh synthesis is what made
+        the summary silent (8-15 s of Piper on a loaded CM4 against the page's 8 s wait).
+        """
+
+        cached = self._cached(text, lang)
+        if os.path.exists(cached):
+            return cached
+        parts = sentences(text)
+        pieces = [self._cached(p, lang) for p in parts]
+        if not pieces or not all(os.path.exists(p) for p in pieces):
+            return None
+        if len(pieces) == 1:
+            return pieces[0]
+        return cached if join_wavs(pieces, cached) else None
+
     def synth_path(self, text: str, lang: str = "en") -> Optional[str]:
         cached = self._cached(text, lang)
         if os.path.exists(cached):
@@ -511,9 +537,25 @@ def menu_lines(lang: str) -> list[str]:
         lines += [strings.get(k) for k in ("welcome", "didnt_catch", "menu_giving_up",
                                            "session_over")]
         lines += [pages.start_cover_line(lang, opt.name) for opt in menu.options.values()]
+        lines += _ending_lines(lang, strings)
     except Exception:  # noqa: BLE001 - a warm-up must never cost the boot
         return []
     return [line for line in lines if isinstance(line, str) and line.strip()]
+
+
+def _ending_lines(lang: str, strings: dict) -> list[str]:
+    """EMORI_EARLY_SUMMARY's share of the warm-up: everything a session's ending can say.
+
+    The failed-start apology, the acks, the cancel line and every summary sentence, so
+    the page's ``cache_only`` request at the end of a session is a join of cached WAVs.
+    Rendered here, at boot, and never between sessions. Nothing with the flag off.
+    """
+
+    from emori_adapter.hostapp import driver  # noqa: PLC0415
+
+    if not driver.early_summary_enabled():
+        return []
+    return [strings.get("session_start_failed"), *driver.ending_lines(lang)]
 
 
 def kiosk_languages() -> list[str]:
@@ -550,11 +592,17 @@ def start_warmup(tts, stt, *, session_active=None) -> Optional[threading.Thread]
 
 
 def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
-          on_reprompt_stage=None) -> None:
+          on_reprompt_stage=None, warm_busy=None, cache_only_reads=False) -> None:
     """Attach /api/tts, /api/stt, /api/stt/health to the app.
 
     ``session_active``: optional zero-arg callable; while it returns True, /api/tts
     answers 409 (the roleplay session owns the speaker - see the interlock below).
+
+    ``warm_busy``: optional zero-arg callable that stops the boot warm-up in place of
+    ``session_active`` (EMORI_EARLY_SUMMARY: stop as soon as a session is minted).
+
+    ``cache_only_reads``: honour ``/api/tts?cache_only=1`` (EMORI_EARLY_SUMMARY). Off, the
+    parameter is ignored and the route is the one it has always been.
 
     ``on_boot_progress``: optional zero-arg callable, invoked when the kiosk
     relays a ONE-SHOT ``pokamind_emori_dbg`` opening/warmup lifecycle stage.
@@ -571,10 +619,10 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
     from fastapi import Request
     from fastapi.responses import FileResponse, JSONResponse
 
-    start_warmup(tts, stt, session_active=session_active)
+    start_warmup(tts, stt, session_active=warm_busy if warm_busy is not None else session_active)
 
     @app.get("/api/tts")
-    async def api_tts(text: str = "", lang: str = "en"):
+    async def api_tts(text: str = "", lang: str = "en", cache_only: str = ""):
         # HARD interlock, not a convention: during a live roleplay session the only voice
         # allowed out of the robot is the session's own TTS. Every on-robot line
         # (menus, greetings, completion feedback) happens strictly BEFORE session start or
@@ -586,6 +634,23 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
                                 status_code=409)
         if tts is None or not text.strip():
             return JSONResponse({"error": "tts unavailable"}, status_code=503)
+        if cache_only_reads and cache_only == "1":
+            # Pre-rendered or nothing, and say so at once: the page then speaks a line it
+            # knows is cached instead of waiting out a synthesis that cannot finish in
+            # time (EMORI_EARLY_SUMMARY's ending). An engine that cannot tell is a miss.
+            has = getattr(tts, "has_cached", None)
+            if not callable(has) or not has(text, lang):
+                return JSONResponse({"error": "not cached"}, status_code=404)
+            read = getattr(tts, "cached_path", None) or tts.synth_path
+            try:
+                path = await asyncio.wait_for(
+                    asyncio.to_thread(read, text, lang), _TTS_SYNTH_TIMEOUT_S)
+            except Exception as e:  # noqa: BLE001 - a miss, never a 500
+                log.warning("TTS cache read failed (%s)", type(e).__name__)
+                path = None
+            if not path:
+                return JSONResponse({"error": "not cached"}, status_code=404)
+            return FileResponse(path, media_type="audio/wav")
         try:
             # to_thread: synthesis is blocking CPU/disk work and this is the event
             # loop. wait_for bounds it -- the worker itself cannot be cancelled, so a
