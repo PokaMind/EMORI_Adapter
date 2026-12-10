@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import tempfile
+import threading
 from typing import Optional, Protocol
 
 log = logging.getLogger("emori.speech.tts")
@@ -64,11 +65,36 @@ class PiperTts:
                 "no Piper voice for language %r - falling back to %s; install "
                 "voices/%s.onnx for native pronunciation", key, path, key,
             )
-        if path not in self._loaded:
-            from piper import PiperVoice  # lazy import
+        with self._load_lock:
+            if path not in self._loaded:
+                from piper import PiperVoice  # lazy import
 
-            self._loaded[path] = PiperVoice.load(path)
-        return self._loaded[path]
+                self._loaded[path] = PiperVoice.load(path)
+            return self._loaded[path]
+
+    # A cold voice is a ~60 MB ONNX load plus onnxruntime's first-run allocations: on a
+    # busy CM4 that measured 3-15 s, paid by the first line the kiosk speaks after a
+    # boot. The warm-up and a kiosk request can both be first, and must not load the
+    # same model twice. Class-level so engines built without __init__ still lock.
+    _load_lock = threading.Lock()
+
+    def warm(self, lang: str) -> bool:
+        """Load ``lang``'s own voice now and run it once, keeping no audio.
+
+        False (and nothing loaded) when this engine has no voice of its own for
+        ``lang``: warming the fallback voice would only hide that it is missing.
+        """
+
+        import io
+        import wave
+
+        key = lang.split("-")[0].split("_")[0].lower()
+        if key not in self.voices:
+            return False
+        voice = self._voice(key)
+        with wave.open(io.BytesIO(), "wb") as wav:
+            voice.synthesize_wav("ok", wav)
+        return True
 
     def synthesize(self, text: str, lang: str = "en") -> Optional[str]:
         import wave

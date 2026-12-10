@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import threading
+import time
 from typing import Optional
 
 log = logging.getLogger("emori.hostapp.speech")
@@ -145,6 +146,11 @@ class PiperEngine:
         self.cache_dir = cache_dir
         self._tts = PiperTts(voices, out_dir=cache_dir)
 
+    def warm(self, lang: str) -> bool:
+        """Load and run ``lang``'s voice once (see :func:`warm`); False without one."""
+
+        return self._tts.warm(lang)
+
     def synth_path(self, text: str, lang: str = "en") -> Optional[str]:
         key = hashlib.sha1(f"{lang}|{text}".encode("utf-8")).hexdigest()[:24]
         cached = os.path.join(self.cache_dir, f"{key}.wav")
@@ -185,6 +191,15 @@ class VoskEngine:
             if path not in self._loaded:
                 self._loaded[path] = self._vosk.Model(path)
             return self._loaded[path]
+
+    def warm(self, lang: str) -> bool:
+        """Load ``lang``'s own model now (see :func:`warm`); False without one."""
+
+        key = lang.split("-")[0].split("_")[0].lower()
+        if key not in self._paths:
+            return False
+        self._model(key)
+        return True
 
     def transcribe(self, pcm: bytes, lang: str = "en", sample_rate: int = 16000) -> str:
         rec = self._vosk.KaldiRecognizer(self._model(lang), sample_rate)
@@ -335,6 +350,84 @@ def build_stt() -> Optional[VoskEngine]:
         return None
 
 
+#: At most this many kiosk languages are warmed: each one keeps a Piper voice (~120 MB
+#: resident) and a Vosk model (70-90 MB) loaded, exactly as its first use would.
+WARM_MAX_LANGS = 3
+
+
+def warm(tts, stt, langs, *, session_active=None) -> list[str]:
+    """Load the robot's voice and menu ears for ``langs`` before anybody needs them.
+
+    Both engines load each language lazily, on first use, and stay loaded. Measured on
+    a CM4: a cold English voice took 14.5 s for one sentence and a cold Catalan one
+    3 s, against 0.05-5 s warm, and ``/api/tts`` gives up at 15 s. Without this the
+    first visitor after every boot or deploy paid that load -- the kiosk's first
+    line fell back to the browser voice and the session started visibly later.
+
+    Runs on a worker thread at startup and speaks nothing: the warm-up sentence goes
+    to memory and is dropped. It stops before the next language once a live session
+    owns the speaker (the Piper-never-during-a-roleplay rule), and an engine failure
+    only costs the speed-up, never the boot. Returns what was warmed (``tts:ca``...).
+    """
+
+    seen: list[str] = []
+    for lang in langs:
+        key = str(lang or "").split("-")[0].split("_")[0].lower()
+        if key and key not in seen:
+            seen.append(key)
+    warmed: list[str] = []
+    started = time.monotonic()
+    for key in seen[:WARM_MAX_LANGS]:
+        for name, engine in (("tts", tts), ("stt", stt)):
+            if callable(session_active) and session_active():
+                log.info("speech warm-up stopped: a session started")
+                return warmed
+            fn = getattr(engine, "warm", None)
+            if not callable(fn):
+                continue
+            try:
+                if fn(key):
+                    warmed.append(f"{name}:{key}")
+            except Exception as e:  # noqa: BLE001 - a cold engine still works later
+                log.warning("speech warm-up: %s %s failed (%s)", name, key, type(e).__name__)
+    if warmed:
+        log.info("speech warmed in %.1fs: %s", time.monotonic() - started, ", ".join(warmed))
+    return warmed
+
+
+def kiosk_languages() -> list[str]:
+    """The languages to warm: the kiosk's live one first, then its Pokamind scope's.
+
+    The same sources the server's LangState reads (the saved toggle, else EMORI_LANG;
+    this robot's verified scope snapshot). Never raises: unknown means English.
+    """
+
+    try:
+        from emori_adapter.hostapp import lang_state  # noqa: PLC0415
+
+        allowed = lang_state.allowed_languages()
+        return [lang_state.LangState(allowed=allowed).current(), *allowed]
+    except Exception:  # noqa: BLE001 - a warm-up must never cost the boot
+        return ["en"]
+
+
+def start_warmup(tts, stt, *, session_active=None) -> Optional[threading.Thread]:
+    """Run :func:`warm` for :func:`kiosk_languages` on a daemon thread.
+
+    A daemon thread: it is CPU work, it must not hold up the boot, and a shutdown
+    mid-load loses nothing. None when neither engine can warm (test doubles, a robot
+    with no voices).
+    """
+
+    if not callable(getattr(tts, "warm", None)) and not callable(getattr(stt, "warm", None)):
+        return None
+    thread = threading.Thread(
+        target=lambda: warm(tts, stt, kiosk_languages(), session_active=session_active),
+        name="speech-warmup", daemon=True)
+    thread.start()
+    return thread
+
+
 def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
           on_reprompt_stage=None) -> None:
     """Attach /api/tts, /api/stt, /api/stt/health to the app.
@@ -350,9 +443,14 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
     progressing boot as an absent learner. Per-frame types (VAD, QR ticks)
     never reach this callback, so a live conversation's walk-away detection
     is untouched.
+
+    Mounting also starts the engines' warm-up (:func:`start_warmup`): the robot's
+    voices and menu ears for its kiosk languages load now, not on the first visitor.
     """
     from fastapi import Request
     from fastapi.responses import FileResponse, JSONResponse
+
+    start_warmup(tts, stt, session_active=session_active)
 
     @app.get("/api/tts")
     async def api_tts(text: str = "", lang: str = "en"):

@@ -446,3 +446,137 @@ def test_real_piper_synthesizes_valid_wav(tmp_path):
     with wave.open(out, "rb") as w:
         assert w.getnchannels() >= 1
         assert w.getnframes() > 0
+
+
+# --- the boot warm-up (speech_api.warm) -------------------------------------------------
+
+
+class _Warmable:
+    def __init__(self, have, fail=()):
+        self.have, self.fail, self.calls = set(have), set(fail), []
+
+    def warm(self, lang):
+        self.calls.append(lang)
+        if lang in self.fail:
+            raise RuntimeError("model unreadable")
+        return lang in self.have
+
+
+def test_warm_loads_each_kiosk_language_once_current_first_and_capped():
+    from emori_adapter.hostapp import speech_api
+
+    tts, stt = _Warmable({"ca", "en", "es"}), _Warmable({"ca"})
+    done = speech_api.warm(tts, stt, ["ca-ES", "ca", "en", "", None, "es", "ar"])
+
+    assert tts.calls == ["ca", "en", "es"]  # deduped, regional tag folded, capped at 3
+    assert stt.calls == ["ca", "en", "es"]
+    assert done == ["tts:ca", "stt:ca", "tts:en", "tts:es"]  # only what each engine has
+
+
+def test_warm_stops_once_a_session_owns_the_speaker():
+    from emori_adapter.hostapp import speech_api
+
+    tts = _Warmable({"ca", "en"})
+    live = iter([False, False, True])
+    done = speech_api.warm(tts, None, ["ca", "en"], session_active=lambda: next(live))
+
+    assert tts.calls == ["ca"]  # the session started before English: nothing more loads
+    assert done == ["tts:ca"]
+
+
+def test_a_failing_or_missing_engine_only_costs_the_speed_up(caplog):
+    from emori_adapter.hostapp import speech_api
+
+    tts = _Warmable({"ca", "en"}, fail={"ca"})
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.speech"):
+        done = speech_api.warm(tts, object(), ["ca", "en"])
+
+    assert done == ["tts:en"]
+    assert "speech warm-up: tts ca failed (RuntimeError)" in caplog.text
+
+
+def test_piper_warm_loads_its_own_voice_once_and_never_the_fallback(monkeypatch):
+    import sys
+    import threading
+    import types
+
+    from emori_adapter.speech.tts import PiperTts
+
+    loads, gate = [], threading.Event()
+
+    class _Voice:
+        def synthesize_wav(self, text, wav):
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(b"\x00\x00" * 16)
+
+    def _load(path):
+        loads.append(path)
+        gate.wait(1.0)  # hold the first load open so a second caller races it
+        return _Voice()
+
+    monkeypatch.setitem(sys.modules, "piper", types.SimpleNamespace(
+        PiperVoice=types.SimpleNamespace(load=_load)))
+    tts = PiperTts({"ca": "voices/ca.onnx", "en": "voices/en.onnx"})
+
+    assert tts.warm("pt") is False and loads == []  # no voice of its own: nothing loads
+    racers = [threading.Thread(target=tts.warm, args=("ca",)) for _ in range(2)]
+    for t in racers:
+        t.start()
+    gate.set()
+    for t in racers:
+        t.join(2.0)
+    assert loads == ["voices/ca.onnx"]
+
+
+def test_vosk_warm_loads_only_a_model_it_has():
+    from emori_adapter.hostapp.speech_api import VoskEngine
+
+    eng = object.__new__(VoskEngine)
+    eng._paths, eng._loaded = {"ca": "models/vosk-ca"}, {}
+    eng._vosk = type("V", (), {"Model": staticmethod(lambda p: ("model", p))})
+
+    assert eng.warm("en") is False and eng._loaded == {}
+    assert eng.warm("ca_ES") is True
+    assert eng._loaded == {"models/vosk-ca": ("model", "models/vosk-ca")}
+
+
+def test_mounting_warms_the_kiosk_languages_in_the_background(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+
+    from emori_adapter.hostapp import speech_api
+
+    started = []
+    real = speech_api.start_warmup
+
+    def _spy(tts, stt, **kw):
+        thread = real(tts, stt, **kw)
+        started.append(thread)
+        return thread
+
+    monkeypatch.setattr(speech_api, "kiosk_languages", lambda: ["ca", "en"])
+    monkeypatch.setattr(speech_api, "start_warmup", _spy)
+    tts = _Warmable({"ca", "en"})
+    speech_api.mount(FastAPI(), tts=tts, stt=None)
+
+    assert started and started[0].daemon and started[0].name == "speech-warmup"
+    started[0].join(2.0)
+    assert tts.calls == ["ca", "en"]
+    # Engines that cannot warm (the endpoint doubles above, a robot with no voices)
+    # start nothing at all.
+    assert speech_api.start_warmup(_FakeTtsEngine(tmp_path), None) is None
+
+
+def test_kiosk_languages_put_the_live_language_first(monkeypatch):
+    from emori_adapter.hostapp import lang_state, speech_api
+
+    monkeypatch.setattr(lang_state, "allowed_languages", lambda: ("ca", "en"))
+    monkeypatch.setattr(lang_state.LangState, "current", lambda self: "en")
+    assert speech_api.kiosk_languages() == ["en", "ca", "en"]
+
+    def _boom():
+        raise RuntimeError("scope unreadable")
+
+    monkeypatch.setattr(lang_state, "allowed_languages", _boom)
+    assert speech_api.kiosk_languages() == ["en"]
