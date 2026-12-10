@@ -1192,14 +1192,16 @@ listens while the robot is still: no player move, no node head move, a command t
 stopped changing, for SETTLE_TICKS ticks. It then needs the residual pitch quiet for
 QUIET_TICKS ticks, a drop from that quiet level of RISE_RAD within a few ticks, and the
 drop held for RISE_HOLD_TICKS ticks. A head resting off its command, or a slow drift, never
-fires. A push while the robot is moving or speaking is not heard: hold the head back
-until it stops. It still needs EMORI_GESTURE_BACK_EXIT on (not 0) and everything that
-needs. Also with 1: a second push while an end is on its way does nothing; a push before
-the page is up waits for the first turn; after the end the head comes back to the person;
-with EMORI_MOTION_TRACE=1 each session's trace carries the push sensing at 2 Hz. The head
-nudge that ends a session (EMORI_GESTURE_THRESHOLD_RAD) is unchanged. 0 (the default) =
-the detector above, unchanged. Ticks are 10 Hz; all are read at start-up. The detector
-will not go below RISE_RAD 0.07, RISE_HOLD_TICKS 3, QUIET_TICKS 3 or SETTLE_TICKS 1.
+fires. A push while the robot is moving or speaking is not heard, and holding it back
+through the move does not help (a head held still becomes the new quiet level): let go,
+and push again once the robot is still. It still needs EMORI_GESTURE_BACK_EXIT on (not 0)
+and everything that needs. Also with 1: a second push while an end is on its way does
+nothing; a push before the page is up waits for the first turn; after the end the head
+comes back to the person; with EMORI_MOTION_TRACE=1 each session's trace carries the
+push sensing at 2 Hz. The head nudge that ends a session (EMORI_GESTURE_THRESHOLD_RAD)
+is unchanged. 0 (the default) = the detector above, unchanged. Ticks are 10 Hz; all are
+read at start-up. The detector will not go below RISE_RAD 0.07, RISE_HOLD_TICKS 3,
+QUIET_TICKS 3 or SETTLE_TICKS 1.
 ```
 
 Shipped in `.env.example` as `#EMORI_GESTURE_BACK_V2=0`, `#EMORI_GESTURE_BACK_RISE_RAD=0.12`, `#EMORI_GESTURE_BACK_RISE_HOLD_TICKS=3`, `#EMORI_GESTURE_BACK_SETTLE_TICKS=5`, `#EMORI_GESTURE_BACK_QUIET_TICKS=5` (commented out: the code default applies).
