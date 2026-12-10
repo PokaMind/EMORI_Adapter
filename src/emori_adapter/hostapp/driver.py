@@ -109,6 +109,18 @@ def _face_fresh(motion: Optional[dict]) -> bool:
     return motion.get("gaze_active") is True
 
 
+def _rpy_of(value: object) -> Optional[tuple[float, float, float]]:
+    """(roll, pitch, yaw) of a motion-block ``{roll, pitch, yaw}`` dict, or None if not one."""
+
+    if not isinstance(value, dict):
+        return None
+    try:
+        out = (float(value["roll"]), float(value["pitch"]), float(value["yaw"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    return out if all(math.isfinite(v) for v in out) else None
+
+
 # Head pitch (deg) held at session start so the robot faces a STANDING person.
 # NEGATIVE is up here: repertoire.nod authors "down" as +16 and farewell's bow as
 # +14. greeting_gesture peaks at -8 but SETTLES at +4, which on a table-top robot
@@ -154,6 +166,14 @@ _GESTURE_SHAPE_DEFAULTS: dict[str, float] = {
     # The push of the head back that leaves whatever is running. See BackPushDetector.
     "EMORI_GESTURE_BACK_THRESHOLD_RAD": 0.15,
     "EMORI_GESTURE_BACK_HOLD_TICKS": 7,
+    # The strict push back (EMORI_GESTURE_BACK_V2=1), read only with that flag on. See
+    # StillBackPushDetector: the drop below the quiet baseline that starts a push, the
+    # still ticks it must hold, how long the robot must have been still, and how many
+    # agreeing samples make the baseline.
+    "EMORI_GESTURE_BACK_RISE_RAD": 0.12,
+    "EMORI_GESTURE_BACK_RISE_HOLD_TICKS": 3,
+    "EMORI_GESTURE_BACK_SETTLE_TICKS": 5,
+    "EMORI_GESTURE_BACK_QUIET_TICKS": 5,
 }
 
 
@@ -203,6 +223,35 @@ def push_turn_gesture_mode() -> bool:
     """
 
     return os.environ.get("EMORI_GESTURE_MODE", "back_drive").strip().lower() == "push_turn"
+
+
+def gesture_back_v2() -> bool:
+    """``EMORI_GESTURE_BACK_V2=1``: the strict push back, and the gesture-end safety around it.
+
+    Off by default, and then nothing below changes. On:
+
+    * the push back reads :class:`~emori_adapter.hostapp.gestures.StillBackPushDetector`,
+      which only counts a push that starts while the robot is still;
+    * a gesture end never stacks a second ``end`` on one already in flight, and one asked
+      for before the session's frame is alive waits for the page's first turn instead of
+      being sent to a page that cannot act on it;
+    * the head comes back to the person after a gesture end, and the sensing is traced
+      per session (``EMORI_MOTION_TRACE``).
+
+    The push back itself still needs ``EMORI_GESTURE_BACK_EXIT`` on.
+    """
+
+    return (os.environ.get("EMORI_GESTURE_BACK_V2", "0") or "").strip() == "1"
+
+
+# The strict push back's idea of a steady command: no axis moved more than this (radians)
+# since the last tick. A command step is the robot moving, whoever authored it.
+_BACK_PUSH_STEADY_RAD = 0.005
+# A state read slower than this may describe the head before the robot started moving, so
+# the strict push back does not take it as a sample.
+_BACK_PUSH_STALE_READ_S = 0.15
+# The per-session sense trace samples at most this often (2 Hz); detector events are extra.
+_SENSE_TRACE_EVERY_S = 0.5
 
 
 # How long the SECOND half of the hidden language toggle may arrive after the first.
@@ -2394,12 +2443,28 @@ class LiveDriver:
         carried on talking. So once the frame is up, the request waits for the first turn
         (on_turn_armed). A frame that never came up has nothing to wait for, and gets the
         same grace clock as any other end.
+
+        With ``EMORI_GESTURE_BACK_V2=1`` two things change:
+
+        * An end already in flight (the watchdog's, or an earlier gesture's) is the answer
+          to this one too. The wish is noted, which changes no label: a pending watchdog
+          reason always wins in the finalize. False, so the caller sends no second `end`,
+          stops no sentence and flicks no antennas in the middle of the page's own ending.
+        * A frame that is not alive yet is not ready either: an `end` sent then reaches a
+          page that cannot act on it, and the grace clock it arms stands every other
+          watchdog down. The request is held, and the first turn the page opens serves it
+          (on_turn_armed), which a page can only do once its frame is alive. A frame that
+          never comes up is still ended by the session-start deadline.
         """
 
+        v2 = gesture_back_v2()
         with self._lock:
+            if v2 and self.end_requested_at is not None:
+                self._gesture_end_wanted = True
+                return False
             first = not self._gesture_end_wanted
             self._gesture_end_wanted = True
-            ready = self._turn_armed_seen or self.frame_alive_at is None
+            ready = self._turn_armed_seen or (self.frame_alive_at is None and not v2)
         if first and ready:
             self.enqueue_cmd("end")
             self.arm_end_grace()
@@ -2996,6 +3061,7 @@ class GestureTicker:
             BackPushDetector,
             DirectionalGestureDetector,
             GestureDetector,
+            StillBackPushDetector,
             _head_angles,
             _residual_enabled,
         )
@@ -3044,10 +3110,31 @@ class GestureTicker:
         # The push of the head back that leaves whatever is running. Added to the gestures
         # above, it replaces none of them. EMORI_GESTURE_BACK_EXIT=0 is the way out of it.
         self._back_exit = os.environ.get("EMORI_GESTURE_BACK_EXIT", "1") != "0"
-        self.back_detector = BackPushDetector(
-            threshold_rad=gesture_shape_param("EMORI_GESTURE_BACK_THRESHOLD_RAD"),
-            hold_ticks=int(gesture_shape_param("EMORI_GESTURE_BACK_HOLD_TICKS")),
-        )
+        # EMORI_GESTURE_BACK_V2=1 swaps in the strict detector, which only counts a push
+        # that starts while the robot is still (see _sense_still_back_push), and turns on
+        # the gesture-end safety in LiveDriver.request_gesture_end and the recentre after.
+        self._back_v2 = gesture_back_v2()
+        if self._back_v2:
+            self.back_detector = StillBackPushDetector(
+                rise_rad=gesture_shape_param("EMORI_GESTURE_BACK_RISE_RAD"),
+                hold_ticks=int(gesture_shape_param("EMORI_GESTURE_BACK_RISE_HOLD_TICKS")),
+                quiet_ticks=int(gesture_shape_param("EMORI_GESTURE_BACK_QUIET_TICKS")),
+            )
+        else:
+            self.back_detector = BackPushDetector(
+                threshold_rad=gesture_shape_param("EMORI_GESTURE_BACK_THRESHOLD_RAD"),
+                hold_ticks=int(gesture_shape_param("EMORI_GESTURE_BACK_HOLD_TICKS")),
+            )
+        # The strict detector's idea of "still", kept on every tick: how many ticks since
+        # the robot last moved its own head, the command one tick ago, and how long this
+        # tick's state read took (written by _run; a direct process_pose call is fresh).
+        self._back_settle_ticks = (
+            max(1, int(gesture_shape_param("EMORI_GESTURE_BACK_SETTLE_TICKS")))
+            if self._back_v2 else 0)
+        self._ticks_since_move = 0
+        self._last_command: Optional[tuple[float, float, float]] = None
+        self._read_s = 0.0
+        self._sense_traced_at: Optional[float] = None
         self._motors_enabled = True
         self._recenter_owed = False
         # The legacy screenless 'begin' by idle head-tilt.  Default off: head
@@ -3161,6 +3248,8 @@ class GestureTicker:
         Runs on every tick, including the ones where the robot is moving its own head.
         """
 
+        if self._back_v2:
+            return self._sense_still_back_push(motion)
         if not self._back_exit_armed():
             self.back_detector.reset()
             return False
@@ -3177,6 +3266,91 @@ class GestureTicker:
             self._recenter_owed = False
             self._recenter_after_turn()
         return False
+
+    def _sense_still_back_push(self, motion: Optional[dict]) -> bool:
+        """EMORI_GESTURE_BACK_V2: the strict detector. True on the tick the push is acted on.
+
+        Still runs on every tick, the busy ones included: those are the ticks that tell
+        the detector the robot moved, so it starts over from a fresh quiet baseline.
+        """
+
+        still = self._robot_still(motion)
+        if not self._back_exit_armed():
+            self.back_detector.reset()
+            return False
+        if self._read_s > _BACK_PUSH_STALE_READ_S:
+            # A late answer may describe the head before the robot started moving. Not a
+            # sample, and not a reason to forget a push that is being held either.
+            return False
+        residual = motion.get("residual") if isinstance(motion, dict) else None
+        pitch = residual.get("pitch") if isinstance(residual, dict) else None
+        if isinstance(pitch, bool) or not isinstance(pitch, (int, float)):
+            pitch = None
+        was_pending = self.back_detector.pending
+        fired = self.back_detector.update(pitch, still=still)
+        self._trace_sense(pitch, still, fired=fired, was_pending=was_pending)
+        if fired:
+            self._back_push_fired()
+            return True
+        if self._recenter_owed and not self.back_detector.pending:
+            # A push too short to count: the head may be parked where it went.
+            self._recenter_owed = False
+            self._recenter_after_turn()
+        return False
+
+    def _robot_still(self, motion: Optional[dict]) -> bool:
+        """Is the robot authoring no head motion at all this tick? For the strict push back.
+
+        Still means: no move running (the player's or one the ROS graph authored), none
+        for ``EMORI_GESTURE_BACK_SETTLE_TICKS`` ticks, and a commanded pose that did not
+        step since the last tick, so gaze streaming and the command re-basing at a move's
+        start count as motion too. A command the node does not report is never still.
+        Called on every tick, so the counters behind it stay true.
+        """
+
+        busy, _ = self._robot_moving(motion)
+        self._ticks_since_move = 0 if busy else self._ticks_since_move + 1
+        command = _rpy_of(motion.get("command")) if isinstance(motion, dict) else None
+        last, self._last_command = self._last_command, command
+        if busy or command is None or last is None:
+            return False
+        if self._ticks_since_move < self._back_settle_ticks:
+            return False
+        return all(abs(now - before) < _BACK_PUSH_STEADY_RAD
+                   for now, before in zip(command, last))
+
+    def _trace_sense(self, pitch: Optional[float], still: bool, *, fired: bool,
+                     was_pending: bool) -> None:
+        """The strict push back's sensing, in the session's motion trace, at 2 Hz at most.
+
+        Plus one record for each thing the detector did: a drop from quiet starting
+        ("rise"), counting ("fire"), or let go before it counted ("decay"). Numbers only,
+        and only while a session runs, so the next "it ended on its own" comes with the
+        evidence for it.
+        """
+
+        if not motion_trace.enabled():
+            return
+        tracker = getattr(self.driver, "tracker", None)
+        if not getattr(tracker, "active", False):
+            return
+        detector = self.back_detector
+        pending = detector.pending
+        event = ("fire" if fired else "rise" if pending and not was_pending
+                 else "decay" if was_pending and not pending else "")
+        now = self._clock()
+        due = self._sense_traced_at is None or now - self._sense_traced_at >= _SENSE_TRACE_EVERY_S
+        if not (due or event):
+            return
+        if due:
+            self._sense_traced_at = now
+        baseline = getattr(detector, "baseline", None)
+        motion_trace.emit(
+            "sense",
+            pitch=None if pitch is None else round(float(pitch), 4),
+            base=None if baseline is None else round(float(baseline), 4),
+            still=int(bool(still)), settled=self._ticks_since_move, ev=event,
+        )
 
     def _back_push_fired(self) -> None:
         self._recenter_owed = False
@@ -3221,6 +3395,12 @@ class GestureTicker:
         if callable(preempt):
             preempt("head pushed back")
         self.driver.submit_legacy_motion(R.exit_ack(reason="gesture ack"))
+        if self._back_v2 and self._push_turn:
+            # A stiff head stays where it was pushed, and the antenna-only acknowledgement
+            # does not move it: measured, it stayed pushed up for seconds after an end, which
+            # reads as a broken robot. Bring it back to the person once the flicks are done.
+            # Its own batch, queued behind them and never dropped.
+            self.driver.submit_legacy_motion([self._head_back_to_person()])
         # ...but refresh the activity clock only once the conversation is
         # REAL. Before the first cycle a nudge is someone poking a robot that
         # never started, and treating it as activity reset the 45 s walk-away
@@ -3406,6 +3586,9 @@ class GestureTicker:
                 self.direction_detector.reset()
                 if not self.detector.update(angles):
                     return
+                # The push back logs its own line; this one tells the two exits apart in
+                # the journal.
+                log.warning("gesture: head nudged, ending the session (legacy)")
                 self._end_session_by_gesture()
                 return
 
@@ -3681,6 +3864,20 @@ class GestureTicker:
             getattr(direction, "name", direction),
         )
 
+    @staticmethod
+    def _head_back_to_person():
+        """A gentle head-only move back to the attentive pose, after a gesture end.
+
+        Slower than the push-turn recenter, because the person may still have a hand near
+        the head, and authored as a goto so the v2 node composes it onto their face.
+        """
+
+        from emori_adapter.models import HeadPose, MotionIntent
+
+        return MotionIntent(kind="goto", head=HeadPose(pitch=4.0, yaw=0.0, roll=0.0),
+                            duration=0.8, interpolation="minjerk",
+                            reason="gesture end: head back to the person")
+
     def _recenter_head(self) -> None:
         """Return the (stiff) head to neutral so push_turn sensing re-arms."""
 
@@ -3775,7 +3972,12 @@ class GestureTicker:
                 # once the robot settles. This fast path skips process_pose entirely,
                 # so it must record the busy edge itself or the busy->idle re-arm
                 # would never run on the polling path.
-                state = self._read_state()
+                if self._back_v2:
+                    started = time.monotonic()
+                    state = self._read_state()
+                    self._read_s = time.monotonic() - started
+                else:
+                    state = self._read_state()
                 motion = _motion(state)
                 # Presence for the conversation watchdog, for free: the v2 shim's
                 # motion block already carries the node's face tracker
@@ -3792,7 +3994,9 @@ class GestureTicker:
                 if busy:
                     self._debug_suppressed(f"{why} (polling fast path)")
                     self._was_busy = True
-                    # A push back is the one gesture that works while the robot moves.
+                    # A push back is the one gesture that works while the robot moves. With
+                    # EMORI_GESTURE_BACK_V2 it does not: this tick tells the strict detector
+                    # the robot moved, so it starts over once the robot is still.
                     self._sense_back_push(motion)
                     self.reset_sensing()
                     # This fast path skips process_pose, and the very motion that

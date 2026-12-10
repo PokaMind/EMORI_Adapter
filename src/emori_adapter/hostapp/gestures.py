@@ -15,7 +15,9 @@ handed to any add-on as a direction.  Training begins
 only through the identity-bearing QR/card path, never through a head movement.
 
 A firm push of the head BACKWARDS, held a little over half a second, is the way out of
-whatever is running: :class:`BackPushDetector`.
+whatever is running: :class:`BackPushDetector`, or with ``EMORI_GESTURE_BACK_V2=1`` the
+strict :class:`StillBackPushDetector`, which only counts a push that starts while the
+robot is still.
 
 The detector is a pure function (``detect_deflection``) over (current pose,
 baseline) so it is unit-testable without a robot. The ``GestureDetector`` class
@@ -33,6 +35,8 @@ from __future__ import annotations
 
 import math
 import os
+import statistics
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -270,6 +274,132 @@ class BackPushDetector:
             return False
         self._run += 1
         if self._run < self.hold_ticks:
+            return False
+        self._run = 0
+        self._fired = True
+        return True
+
+
+@dataclass
+class StillBackPushDetector:
+    """The strict push back (``EMORI_GESTURE_BACK_V2=1``): a fast drop from a quiet, still head.
+
+    :class:`BackPushDetector` assumes the robot's own motion only dips the residual briefly.
+    Measured on a v2 robot, it does not: during a commanded move the residual follows the
+    command's velocity (servo lag), a head often stops a few degrees short of a downward
+    target, and gaze steps the command while the head stays where it is. Those offsets reach
+    -0.15 rad and stay there for seconds, so the absolute threshold fired again and again
+    with nobody touching the head. At true rest the same residual stays within a few
+    hundredths of a radian.
+
+    So this one only listens while the robot is still, and only to a change:
+
+    * ``still`` is the caller's word that the robot authors no head motion this tick (no
+      move running, settled for a few ticks, a steady command). A tick that is not still,
+      or carries no sample, forgets everything: the baseline, the run, and a spent latch.
+    * The baseline is the median of ``quiet_ticks`` samples that agree within
+      ``quiet_band_rad``.
+    * A push starts when the residual falls ``rise_rad`` below that baseline within
+      ``max_rise_ticks`` of the last quiet window, i.e. a fast drop rather than a creep.
+    * It fires once it has stayed ``stay_rad`` below the baseline for ``hold_ticks`` ticks
+      and gone at least ``peak_rad`` deep, and it rearms when the head comes back to within
+      ``release_rad`` of the baseline.
+
+    Replayed over about ten minutes of a real robot's residual, sessions included, it fires
+    once, on the one real push (``tests/hostapp/test_back_push_replay.py``). The price is
+    coverage: a push that starts while the robot is moving is not counted at all.
+    """
+
+    quiet_ticks: int = 5
+    quiet_band_rad: float = 0.010
+    rise_rad: float = 0.12
+    max_rise_ticks: int = 4
+    stay_rad: float = 0.10
+    peak_rad: float = 0.15
+    hold_ticks: int = 3
+    release_rad: float = 0.05
+    _history: deque = field(default_factory=deque, init=False, repr=False)
+    _baseline: Optional[float] = field(default=None, init=False, repr=False)
+    _since_quiet: int = field(default=0, init=False, repr=False)
+    _run: int = field(default=0, init=False, repr=False)
+    _peak: float = field(default=0.0, init=False, repr=False)
+    _fired: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # A typo in a robot's .env must not turn the robot's own moves into exits. The
+        # rise floor is the lowest value the replay was checked at.
+        self.quiet_ticks = max(3, int(self.quiet_ticks))
+        self.max_rise_ticks = max(1, int(self.max_rise_ticks))
+        self.hold_ticks = max(3, int(self.hold_ticks))
+        self.rise_rad = max(0.07, float(self.rise_rad))
+        self.peak_rad = max(0.10, float(self.peak_rad))
+        self.stay_rad = min(float(self.stay_rad), self.rise_rad)
+        self.quiet_band_rad = max(0.0, min(float(self.quiet_band_rad), self.rise_rad / 2.0))
+        self.release_rad = max(0.0, float(self.release_rad))
+        self._history = deque(maxlen=self.quiet_ticks)
+
+    @property
+    def pending(self) -> bool:
+        """A drop from quiet has started and has not yet been held long enough, or let go."""
+
+        return self._run > 0
+
+    @property
+    def baseline(self) -> Optional[float]:
+        """The quiet residual a push is measured from, or None while there is none."""
+
+        return self._baseline
+
+    def reset(self) -> None:
+        """Forget everything. With no baseline there is nothing a spent push could return to."""
+
+        self._history.clear()
+        self._baseline = None
+        self._since_quiet = 0
+        self._run = 0
+        self._peak = 0.0
+        self._fired = False
+
+    def update(self, pitch: Optional[float], *, still: bool) -> bool:
+        """One 10 Hz sample of the residual pitch. True exactly once per push."""
+
+        if pitch is None or not still:
+            self.reset()
+            return False
+        pitch = float(pitch)
+        if self._fired:
+            if self._baseline is None or pitch - self._baseline > -self.release_rad:
+                # Let go. The next push needs a fresh quiet window first.
+                self.reset()
+            return False
+        if self._run:
+            self._since_quiet += 1
+            delta = pitch - self._baseline
+            if delta > -self.stay_rad:
+                # Let go before it counted: a knock, not a push.
+                self._run = 0
+                return False
+            self._run += 1
+            self._peak = min(self._peak, delta)
+            return self._fire_if_held()
+        self._history.append(pitch)
+        if (len(self._history) == self.quiet_ticks
+                and max(self._history) - min(self._history) <= self.quiet_band_rad):
+            self._baseline = statistics.median(self._history)
+            self._since_quiet = 0
+        else:
+            self._since_quiet += 1
+        if self._baseline is None or self._since_quiet > self.max_rise_ticks:
+            return False
+        delta = pitch - self._baseline
+        if delta > -self.rise_rad:
+            return False
+        self._run = 1
+        self._peak = delta
+        return self._fire_if_held()
+
+    def _fire_if_held(self) -> bool:
+        if self._run < self.hold_ticks or self._peak > -self.peak_rad:
             return False
         self._run = 0
         self._fired = True
