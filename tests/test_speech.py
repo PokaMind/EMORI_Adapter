@@ -580,3 +580,91 @@ def test_kiosk_languages_put_the_live_language_first(monkeypatch):
 
     monkeypatch.setattr(lang_state, "allowed_languages", _boom)
     assert speech_api.kiosk_languages() == ["en"]
+
+
+# --- sentence-level synthesis cache --------------------------------------------------------
+
+
+class _CountingPiper:
+    """Stands in for PiperTts: one 16 kHz mono frame per character, and a call log."""
+
+    def __init__(self, out_dir):
+        self.out_dir, self.calls = out_dir, []
+
+    def synthesize(self, text, lang="en"):
+        self.calls.append((text, lang))
+        out = self.out_dir / f"raw_{len(self.calls)}.wav"
+        with wave.open(str(out), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"\x01\x00" * len(text))
+        return str(out)
+
+
+def _engine(tmp_path):
+    from emori_adapter.hostapp.speech_api import PiperEngine
+
+    eng = object.__new__(PiperEngine)
+    eng.cache_dir = str(tmp_path / "cache")
+    (tmp_path / "cache").mkdir()
+    eng._tts = _CountingPiper(tmp_path)
+    return eng
+
+
+def _frames(path):
+    with wave.open(path, "rb") as w:
+        return w.getnframes()
+
+
+def test_sentences_cut_only_where_a_sentence_ends():
+    from emori_adapter.hostapp.speech_api import sentences
+
+    assert sentences("Hello Sara. Welcome! Say one, or two?  Thanks") == [
+        "Hello Sara.", "Welcome!", "Say one, or two?", "Thanks"]
+    assert sentences("Version 3.5 is out, e.g.now") == ["Version 3.5 is out, e.g.now"]
+    assert sentences("  Hola.  ") == ["Hola."]
+
+
+def test_a_greeting_before_a_known_menu_synthesizes_only_the_greeting(tmp_path):
+    eng = _engine(tmp_path)
+    menu = "Welcome. To choose your practice, say one for A, or two for B."
+    eng.synth_path(menu, "en")
+    eng._tts.calls.clear()
+
+    path = eng.synth_path("Hello Sara. " + menu, "en")
+
+    assert eng._tts.calls == [("Hello Sara.", "en")]  # the menu's sentences came from cache
+    gap = int(16000 * 0.12)
+    words = ["Hello Sara.", "Welcome.", "To choose your practice, say one for A, or two for B."]
+    assert _frames(path) == sum(map(len, words)) + gap * (len(words) - 1)
+    eng._tts.calls.clear()
+    assert eng.synth_path("Hello Sara. " + menu, "en") == path and eng._tts.calls == []
+
+
+def test_prerender_skips_what_is_cached_and_stops_for_a_session(tmp_path):
+    eng = _engine(tmp_path)
+    eng.synth_path("One.", "ca")
+    eng._tts.calls.clear()
+
+    assert eng.prerender("One. Two. Three.", "ca") == 2
+    assert eng._tts.calls == [("Two.", "ca"), ("Three.", "ca")]
+    eng._tts.calls.clear()
+    live = iter([False, True])
+    assert eng.prerender("Four. Five.", "ca", session_active=lambda: next(live)) == 1
+    assert eng._tts.calls == [("Four.", "ca")]
+
+
+def test_warm_prerenders_the_kiosk_menu_in_each_language(monkeypatch, tmp_path):
+    from emori_adapter.hostapp import speech_api
+
+    eng = _engine(tmp_path)
+    monkeypatch.setattr(eng, "warm", lambda lang: True, raising=False)
+    monkeypatch.setattr(speech_api, "menu_lines",
+                        lambda lang: [f"Menu {lang}. Say one.", "Sorry."])
+    done = speech_api.warm(eng, None, ["ca", "en"])
+
+    assert done == ["tts:ca", "tts:en", "menu sentences:6"]  # three per language: cached per language
+    assert sorted(eng._tts.calls) == sorted([
+        ("Menu ca.", "ca"), ("Say one.", "ca"), ("Sorry.", "ca"),
+        ("Menu en.", "en"), ("Say one.", "en"), ("Sorry.", "en")])

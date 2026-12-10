@@ -134,6 +134,54 @@ def journal_safe_debug(body: dict) -> dict:
     return safe
 
 
+# A sentence ends at . ! ? or an ellipsis FOLLOWED BY WHITESPACE: "3.5", "e.g.x" and a
+# decimal stay whole. Piper phonemizes sentence by sentence anyway, so a line joined from
+# its sentences sounds like the line synthesized whole, with this short pause between.
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?\u2026])\s+")
+_SENTENCE_GAP_S = 0.12
+
+
+def sentences(text: str) -> list[str]:
+    """``text`` cut into its sentences (one item when there is nothing to cut)."""
+
+    return [part for part in (p.strip() for p in _SENTENCE_BREAK.split(text.strip())) if part]
+
+
+def join_wavs(paths: list[str], out: str) -> bool:
+    """Write the WAVs at ``paths`` one after another into ``out``. False if they differ.
+
+    Written to a temporary file and moved into place, so a reader never sees half a file.
+    """
+
+    import wave
+
+    frames: list[bytes] = []
+    params = None
+    try:
+        for path in paths:
+            with wave.open(path, "rb") as wav:
+                shape = (wav.getnchannels(), wav.getsampwidth(), wav.getframerate())
+                if params is None:
+                    params = shape
+                elif shape != params:
+                    return False
+                frames.append(wav.readframes(wav.getnframes()))
+        if params is None:
+            return False
+        channels, width, rate = params
+        gap = b"\x00" * (int(rate * _SENTENCE_GAP_S) * channels * width)
+        tmp = f"{out}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with wave.open(tmp, "wb") as wav:
+            wav.setnchannels(channels)
+            wav.setsampwidth(width)
+            wav.setframerate(rate)
+            wav.writeframes(gap.join(frames))
+        os.replace(tmp, out)
+        return True
+    except (OSError, EOFError, wave.Error):
+        return False
+
+
 class PiperEngine:
     """Synthesizes WAVs with Piper, cached by (lang, text) content hash."""
 
@@ -151,11 +199,41 @@ class PiperEngine:
 
         return self._tts.warm(lang)
 
-    def synth_path(self, text: str, lang: str = "en") -> Optional[str]:
+    def prerender(self, text: str, lang: str, *, session_active=None) -> int:
+        """Put ``text``'s sentences in the cache now; returns how many were new.
+
+        One sentence at a time, checking ``session_active`` before each: Piper must
+        never run during a roleplay. Synthesizes nothing that is already cached.
+        """
+
+        made = 0
+        for part in sentences(text):
+            if os.path.exists(self._cached(part, lang)):
+                continue
+            if callable(session_active) and session_active():
+                break
+            if self.synth_path(part, lang):
+                made += 1
+        return made
+
+    def _cached(self, text: str, lang: str) -> str:
         key = hashlib.sha1(f"{lang}|{text}".encode("utf-8")).hexdigest()[:24]
-        cached = os.path.join(self.cache_dir, f"{key}.wav")
+        return os.path.join(self.cache_dir, f"{key}.wav")
+
+    def synth_path(self, text: str, lang: str = "en") -> Optional[str]:
+        cached = self._cached(text, lang)
         if os.path.exists(cached):
             return cached
+        # Sentence by sentence, each one cached on its own. The kiosk speaks a line made
+        # of a short new sentence and a long known one ("Hello Sara." + the whole topic
+        # menu, "Sorry, I didn't catch that." + the menu): as one text it was a new
+        # 12-40 s synthesis on a CM4, past the page's 8 s wait, so the robot said nothing.
+        # Now only the new sentence is synthesized and the rest is read from the cache.
+        parts = sentences(text)
+        if len(parts) > 1:
+            pieces = [self.synth_path(part, lang) for part in parts]
+            if all(pieces) and join_wavs(pieces, cached):
+                return cached
         path = self._tts.synthesize(text, lang)
         if path is None:
             return None
@@ -390,9 +468,45 @@ def warm(tts, stt, langs, *, session_active=None) -> list[str]:
                     warmed.append(f"{name}:{key}")
             except Exception as e:  # noqa: BLE001 - a cold engine still works later
                 log.warning("speech warm-up: %s %s failed (%s)", name, key, type(e).__name__)
+    # Then the lines the kiosk speaks most, sentence by sentence: the topic menu took
+    # 13-40 s to synthesize on a CM4 the first time, and the page waits 8 s.
+    render = getattr(tts, "prerender", None)
+    if callable(render):
+        made = 0
+        for key in seen[:WARM_MAX_LANGS]:
+            for line in menu_lines(key):
+                if callable(session_active) and session_active():
+                    log.info("speech warm-up stopped: a session started")
+                    return warmed
+                try:
+                    made += render(line, key, session_active=session_active)
+                except Exception as e:  # noqa: BLE001 - the line is synthesized on use
+                    log.warning("speech warm-up: menu line %s failed (%s)", key,
+                                type(e).__name__)
+        if made:
+            warmed.append(f"menu sentences:{made}")
     if warmed:
         log.info("speech warmed in %.1fs: %s", time.monotonic() - started, ", ".join(warmed))
     return warmed
+
+
+def menu_lines(lang: str) -> list[str]:
+    """What the kiosk landing page says in ``lang``: its topic menu and its fixed lines.
+
+    The menu the server serves (server._load_menu, read when it is needed, so a test that
+    never warms a real engine never imports the server). Empty when it cannot be read.
+    """
+
+    try:
+        from emori_adapter.hostapp import pages, server  # noqa: PLC0415
+
+        strings = pages.UI_STRINGS.get(lang) or {}
+        lines = [server._load_menu(lang).prompt]
+        lines += [strings.get(k) for k in ("welcome", "didnt_catch", "menu_giving_up",
+                                           "session_over")]
+    except Exception:  # noqa: BLE001 - a warm-up must never cost the boot
+        return []
+    return [line for line in lines if isinstance(line, str) and line.strip()]
 
 
 def kiosk_languages() -> list[str]:
