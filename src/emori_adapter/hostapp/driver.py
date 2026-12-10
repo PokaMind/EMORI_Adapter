@@ -2195,7 +2195,13 @@ class LiveDriver:
         # the EMORI_CUE_MOTION kill-switch off this is the talking gesture it has
         # always been, down to the beat count and the reason string.
         plan_events = self.plan_events
-        if self._cue_config.motion:
+        if self.ending_at is not None:
+            # EMORI_EARLY_SUMMARY only (nothing else sets ending_at): the frame acknowledged
+            # the end and the farewell owns the head. A sentence its player is still
+            # finishing gets no motion of its own, as a deduped one gets none.
+            motion_trace.emit("sentence", at=t_event, plan=0, seq=seq, chars=len(text),
+                              authored=authored, after_end=True)
+        elif self._cue_config.motion:
             plan_id = motion_trace.begin_plan(wanted=plan_events is not None)
             try:
                 result = self.cue.on_sentence(
@@ -2448,6 +2454,11 @@ class LiveDriver:
             preview = self.tracker.preview()
             lang = preview["lang"]
             self._farewell_done = True
+            # The farewell owns the head from here. The frame does not stop its player when
+            # it posts 'received', so the tts_ended of a sentence still playing must not
+            # settle over the bow (on_tts_ended supersedes), nor a later sentence plan one
+            # (on_utterance, gated on ending_at).
+            self._cue_open = False
             self.counters["end_received"] += 1
         # What the sentence was still going to do stops, and the goodbye is next. Outside
         # the lock, as every motion submit in this file.

@@ -410,6 +410,28 @@ def test_end_received_starts_the_ending_once():
         _stop(d)
 
 
+@pytest.mark.parametrize("early", [False, True])
+def test_after_end_received_a_late_sentence_does_not_move_over_the_farewell(early):
+    """The frame's player may still be finishing a reply when it posts 'received'."""
+
+    d, moves = _driver(early=early)
+    try:
+        d.on_utterance(d.stamp({"type": "pokamind_ai_utterance", "seq": 1,
+                                "text": "Thanks for coming in today."}))
+        d.on_end_progress({"type": "pokamind_session_end_progress", "step": "received"})
+        after = len(moves)
+        d.on_utterance(d.stamp({"type": "pokamind_ai_utterance", "seq": 2,
+                                "text": "There is one more thing I wanted to say."}))
+        d.on_tts_ended(d.stamp({"type": "pokamind_tts_ended"}))
+        assert d.tracker.utterances == 2                     # still counted
+        if early:
+            assert moves[after:] == []                       # the farewell keeps the head
+        else:
+            assert moves[after:] != []                       # the flag off: as it always was
+    finally:
+        _stop(d)
+
+
 def test_end_received_without_a_session_is_ignored():
     d, moves = _driver(early=True)
     try:
