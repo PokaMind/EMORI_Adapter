@@ -361,8 +361,9 @@ def test_kiosk_never_auto_commits_the_default_topic():
     assert "function onMiss()" in src and "function giveUp()" in src
     # A miss or a give-up never starts anything.
     miss = src[src.index("function onMiss()"):src.index("function giveUp()")]
-    give_up = src[src.index("function giveUp()"):src.index("function giveUp()") + 1500]
-    assert "beginSession(" not in miss and "beginSession(" not in give_up.split("\nfunction ")[0]
+    give_up = src[src.index("function giveUp()"):]
+    give_up = give_up[: give_up.index("function ", len("function giveUp()"))]  # up to the next function
+    assert "beginSession(" not in miss and "beginSession(" not in give_up
     assert "S.menu_giving_up" in src
 
 
