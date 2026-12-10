@@ -60,6 +60,10 @@ TURN_REJECTED_EVENT = "pokamind_turn_rejected"
 # (see hostapp/pages.py `pokamind_emori_vad` branch). Feeds the watchdog's stall
 # clock so a long, continuously-spoken answer is never force-ended mid-turn.
 USER_SPEAKING_EVENT = "pokamind_user_speaking"
+# The kiosk frame's end-of-session protocol: one step at the start of each long wait of
+# its end chain (received, flushed, overview, ignored, failed). Acted on only with
+# EMORI_EARLY_SUMMARY=1 (LiveDriver.on_end_progress); otherwise recorded and relayed.
+END_PROGRESS_EVENT = "pokamind_session_end_progress"
 
 # Envelope sections that are {str: float} metric dicts.
 _METRIC_SECTIONS = (
