@@ -421,3 +421,29 @@ def test_bridge_drops_libcamerasrc_properties_this_build_lacks(tmp_path):
     assert "libcamerasrc auto-focus-mode=2 !" in pipeline
     assert "nope-prop" not in pipeline
     assert "no property 'nope-prop'" in err
+
+
+def test_both_scanners_pause_at_least_as_long_as_the_pass_they_just_ran(monkeypatch):
+    # A fixed 100 ms pause after a ~600 ms CM4 pass kept a core pegged on an idle kiosk
+    # (G-QR6); the pause now follows the pass, so the scanner is at most half a core.
+    for path in ("/", "/identify"):
+        page = _page(monkeypatch, path)
+        assert "pause=qrPause(r.ms);" in page, path
+        assert "requestAnimationFrame(scan), pause); }" in page, path
+        assert "requestAnimationFrame(scan), QRCFG.ms)" not in page, path
+
+
+@node
+def test_the_scan_pause_is_the_floor_or_the_pass_capped_at_two_seconds(tmp_path):
+    from emori_adapter.hostapp import pages
+
+    mod = tmp_path / "pause.js"
+    mod.write_text(
+        "const location={search:''};\n" + pages._QR_SCAN_JS
+        + "\nconsole.log(JSON.stringify([qrPause(0),qrPause(40),qrPause(100),"
+          "qrPause(612),qrPause(9000),qrPause(undefined),qrPause(NaN)]));\n",
+        encoding="utf-8")
+    run = subprocess.run([shutil.which("node"), mod.as_posix()],
+                         capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stderr
+    assert json.loads(run.stdout) == [100, 100, 100, 612, 2000, 100, 100]

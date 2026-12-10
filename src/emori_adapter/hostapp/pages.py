@@ -571,6 +571,10 @@ const QRCFG=(function(){
   return {crop:num('qrcrop',0.55,0.2,1.0), dark:num('qrdark',32,0,255),
           lit:num('qrlit',64,0,255), ms:num('qrms',100,0,2000)};
 })();
+// The pause before the next pass is at least the pass just run: a CM4 spends ~600 ms
+// decoding one 720p pass, and a fixed 100 ms pause kept a core pegged all day on an
+// idle kiosk (G-QR6). A fast machine still scans every QRCFG.ms.
+function qrPause(passMs){ return Math.max(QRCFG.ms, Math.min(2000, passMs||0)); }
 function qrLuma(d,i){ return (d[i]*77+d[i+1]*150+d[i+2]*29)>>8; }
 function qrStats(d){ let min=255,max=0,sum=0,n=0;
   for(let i=0;i<d.length;i+=16){ const l=qrLuma(d,i);
@@ -772,16 +776,16 @@ setInterval(async ()=>{ if(navigating) return;
 """ + _STT_JS + """
 async function startCam(){ try{ v.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:{ideal:1280},height:{ideal:720}},audio:false}); requestAnimationFrame(scan); }
   catch(e){ msg.textContent=S.cam_unavailable; } }
-function scan(){ if(phase!=='scan') return;
+function scan(){ if(phase!=='scan') return; let pause=QRCFG.ms;
   if(v.readyState===v.HAVE_ENOUGH_DATA && v.videoWidth){
     c.width=v.videoWidth; c.height=v.videoHeight; ctx.drawImage(v,0,0,c.width,c.height);
-    const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass);
+    const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass); pause=qrPause(r.ms);
     qrPass=(qrPass+1)%4;
     qrlight.textContent=S.light_label+' '+Math.round(r.mean*100/255)+'% · '+r.range+' · '+r.pass+' '+Math.round(r.ms)+'ms';
     if(Date.now()>msgHold) msg.textContent=r.dark?S.too_dark:S.hold_badge;
     qrTel(r); qrShot(c,r);
     if(r.data){ qrTel(r,true); onBadge(r.data); return; } }
-  setTimeout(()=>requestAnimationFrame(scan), QRCFG.ms); }
+  setTimeout(()=>requestAnimationFrame(scan), pause); }
 async function priorityQr(data){ const now=Date.now();
   if(data===lastQr && now-lastQrAt<3000) return false;
   lastQr=data; lastQrAt=now;
@@ -943,15 +947,15 @@ async function start(){
 const qrbox=document.getElementById('qrbox'), qrlight=document.getElementById('qrlight');
 qrbox.style.width=qrbox.style.height=(QRCFG.crop*100).toFixed(0)+'%';
 let qrPass=0;
-function scan(){ if(done) return;
+function scan(){ if(done) return; let pause=QRCFG.ms;
   if(v.readyState===v.HAVE_ENOUGH_DATA && v.videoWidth){
     c.width=v.videoWidth; c.height=v.videoHeight; ctx.drawImage(v,0,0,c.width,c.height);
-    const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass);
+    const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass); pause=qrPause(r.ms);
     qrPass=(qrPass+1)%4;
     qrlight.textContent='light '+Math.round(r.mean*100/255)+'% · '+r.range+' · '+r.pass+' '+Math.round(r.ms)+'ms';
     if(Date.now()>msgHold) msg.textContent=r.dark?'too dark — add light, or tap Just practice':'hold the badge in the box';
     if(r.data){ identify(r.data); return; } }
-  setTimeout(()=>requestAnimationFrame(scan), QRCFG.ms); }
+  setTimeout(()=>requestAnimationFrame(scan), pause); }
 async function priorityQr(qr){ const now=Date.now();
   if(qr===lastQr && now-lastQrAt<3000) return false;
   lastQr=qr; lastQrAt=now;
