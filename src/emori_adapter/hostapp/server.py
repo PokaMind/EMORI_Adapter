@@ -2145,11 +2145,17 @@ def _build_app(overrides: dict | None = None):
             Only for a claim this server accepted a moment ago (``_ScanAck``), never while
             a session is live, and dropped rather than queued when the robot is already
             moving (``drop_if_busy``): it is an acknowledgement, never worth waiting for.
+            Not while the head is an input device either (push-turn selection, the same
+            ``head_reserved`` the cue lane, the skill intake and the idle tick stand down
+            for): a nod there wipes the detector's baseline just before the person is
+            asked to turn the head.
             """
 
             if not scan_ack.take():
                 return JSONResponse({"error_code": "no_claim"}, status_code=409)
             if getattr(getattr(driver, "tracker", None), "active", False):
+                return {"ok": True, "moved": False}
+            if driver.head_reserved():
                 return {"ok": True, "moved": False}
             moved = driver.submit_legacy_motion(
                 R.nod(depth_deg=8.0, duration=0.25, reason="badge scan ack"),

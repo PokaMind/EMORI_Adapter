@@ -1082,9 +1082,11 @@ Instant acknowledgement of a badge. The moment /api/badge/claim accepts a badge 
 page plays a short content-free chime (static/badge-ok.wav, under 300 ms, written by
 scripts/build_badge_chime.py) and asks for a small nod (POST /api/gesture/ack, an
 8-degree nod dropped rather than queued when the robot is already moving). The server
-nods only once per claim it accepted in the last 5 s, never during a live session and
-never while an add-on mode owns the robot, so a refused badge (which keeps its own cue,
-EMORI_UNREGISTERED_BADGE_FEEDBACK) never gets either. The chime is the same for every
+nods only once per claim it accepted in the last 5 s, never during a live session, never
+while an add-on mode owns the robot and never while the head is an input device
+(push-turn selection, the same rule the idle tick and the cue lane follow). A refused
+badge (which keeps its own cue, EMORI_UNREGISTERED_BADGE_FEEDBACK) gets neither the chime
+nor the nod. The chime is the same for every
 badge and reveals nothing about who scanned. The page waits for a chime still playing
 before it navigates, at most 400 ms after the claim. Default 0 (off): neither route
 exists. Takes a restart.

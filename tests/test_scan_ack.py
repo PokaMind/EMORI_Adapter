@@ -129,6 +129,17 @@ def test_no_nod_while_an_add_on_owns_the_robot(monkeypatch):
     assert player.submitted == []
 
 
+def test_no_nod_while_the_head_is_an_input_device(monkeypatch):
+    """Push-turn selection owns the head: a nod would wipe the detector's baseline."""
+
+    player = _RecordingPlayer()
+    with _client(monkeypatch, player, on=True) as client:
+        client.app.state.driver.set_head_reserved(lambda: True)
+        assert _claim(client, "EMORI:anna-001") == 202
+        assert client.post("/api/gesture/ack").json() == {"ok": True, "moved": False}
+    assert player.submitted == []
+
+
 def test_no_nod_during_a_live_session(monkeypatch):
     player = _RecordingPlayer()
     with _client(monkeypatch, player, on=True) as client:
