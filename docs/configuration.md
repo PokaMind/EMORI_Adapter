@@ -365,6 +365,21 @@ contact. 0 = the old attentive breath while listening.
 
 Shipped in `.env.example` as `EMORI_LISTEN_STILL=1`.
 
+### `EMORI_HOLD_MOTION_WHILE_LISTENING`
+
+```text
+1 = the engagement lane keeps still while the learner has the floor: from the moment
+the turn arms until the reply starts (the watchdog's ARMED, OPEN and SUBMITTED states).
+Its nods, lean-ins and antenna wiggles were reaching the open mic as speech the learner
+never gave. Only the engine's own neutral gaze gets through, slowed and head-only; the
+camera cycle still runs (translation, metrics, presence). The "your turn" cue and the
+watchdog's re-prompt become slow, head-only leans, so no antenna snaps on an open mic.
+Separate from EMORI_LISTEN_STILL, which holds the idle breath. 0 (the default) = every
+lane as before. Read at start-up.
+```
+
+Shipped in `.env.example` as `#EMORI_HOLD_MOTION_WHILE_LISTENING=0` (commented out: the code default applies).
+
 ### `EMORI_MENU_GRAMMAR`
 
 ```text
@@ -1167,6 +1182,27 @@ EMORI_GESTURE_BACK_EXIT=0 turns it off and takes a restart. Every other gesture 
 ```
 
 Shipped in `.env.example` as `#EMORI_GESTURE_BACK_EXIT=1`, `#EMORI_GESTURE_BACK_THRESHOLD_RAD=0.15`, `#EMORI_GESTURE_BACK_HOLD_TICKS=7`.
+
+### `EMORI_GESTURE_BACK_V2`, `EMORI_GESTURE_BACK_RISE_RAD`, `EMORI_GESTURE_BACK_RISE_HOLD_TICKS`, `EMORI_GESTURE_BACK_SETTLE_TICKS`, `EMORI_GESTURE_BACK_QUIET_TICKS`
+
+```text
+1 = the strict push back. The default detector counts any residual past its threshold,
+including the robot's own servo lag, so its own moves could end a session. This one only
+listens while the robot is still: no player move, no node head move, a command that has
+stopped changing, for SETTLE_TICKS ticks. It then needs the residual pitch quiet for
+QUIET_TICKS ticks, a drop from that quiet level of RISE_RAD within a few ticks, and the
+drop held for RISE_HOLD_TICKS ticks. A head resting off its command, or a slow drift, never
+fires. A push while the robot is moving or speaking is not heard: hold the head back
+until it stops. It still needs EMORI_GESTURE_BACK_EXIT on (not 0) and everything that
+needs. Also with 1: a second push while an end is on its way does nothing; a push before
+the page is up waits for the first turn; after the end the head comes back to the person;
+with EMORI_MOTION_TRACE=1 each session's trace carries the push sensing at 2 Hz. The head
+nudge that ends a session (EMORI_GESTURE_THRESHOLD_RAD) is unchanged. 0 (the default) =
+the detector above, unchanged. Ticks are 10 Hz; all are read at start-up. The detector
+will not go below RISE_RAD 0.07, RISE_HOLD_TICKS 3, QUIET_TICKS 3 or SETTLE_TICKS 1.
+```
+
+Shipped in `.env.example` as `#EMORI_GESTURE_BACK_V2=0`, `#EMORI_GESTURE_BACK_RISE_RAD=0.12`, `#EMORI_GESTURE_BACK_RISE_HOLD_TICKS=3`, `#EMORI_GESTURE_BACK_SETTLE_TICKS=5`, `#EMORI_GESTURE_BACK_QUIET_TICKS=5` (commented out: the code default applies).
 
 ### `EMORI_GESTURE_DEBUG`
 
