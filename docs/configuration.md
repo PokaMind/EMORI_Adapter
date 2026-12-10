@@ -1053,6 +1053,28 @@ while an add-on mode is active.
 
 Shipped in `.env.example` as `EMORI_SCAN_GREETING=0`.
 
+### `EMORI_QR_FAST`
+
+```text
+Faster badge reading. The hub's second reader (zxing-cpp, POST /api/qr-frame) decodes
+QR codes only, from a greyscale JPEG decode, and answers with its decode time, which the
+kiosk's emori_qr_badge telemetry then reports as `ms` for a zxing read. The kiosk
+landing page uploads frames pipelined: one in flight, the next once it has answered and
+300 ms have passed (?qrzxms=), instead of one every 1.2 s. A scene gate keeps an idle
+kiosk where it was: once a 1/16-subsampled mean of the whole frame has not moved by more
+than 4 levels (?qrscene=) for 10 s (?qrzxquiet=), uploads fall back to one a second
+(?qrzxidle=); any change brings the fast cadence back. In the page's own jsQR reader the
+canvas is created with willReadFrequently and resized only when the camera's size changes
+(on /identify too), and jsQR no longer tries inverted codes on the landing page, since
+zxing-cpp does on every upload. Measured off the robot on 720p badge frames: about 15 ms
+per decode against about 65 ms for the default call, with the same reads; the on-robot
+gain is not measured yet. Re-run the runbook's G-QR6 idle-CPU check on a bench robot
+before relying on it. Default 0 (off): the pages and the decoder are exactly as before.
+Takes a restart.
+```
+
+Shipped in `.env.example` as `#EMORI_QR_FAST=0` (commented out: the code default applies).
+
 ### `EMORI_SCAN_ACK`
 
 ```text

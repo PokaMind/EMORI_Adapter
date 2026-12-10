@@ -1351,7 +1351,7 @@ if(START_LINE) say(START_LINE,()=>coverHold(false),coverAudible);
 # node, cannot tell the flags exist. So a flag adds no ``__TOKEN__`` to a template. It
 # EDITS the template through anchored ``(old, new)`` pairs, and ``with_edits`` refuses an
 # anchor that is missing or appears twice: a template change that moves an anchor fails
-# the flag's own tests instead of serving a page with a flag half applied.
+# tests/test_badge_page_flags.py instead of serving a page with a flag half applied.
 
 
 def with_edits(template: str, edits) -> str:
@@ -1367,6 +1367,73 @@ def with_edits(template: str, edits) -> str:
         template = template.replace(old, new)
     return template
 
+
+# EMORI_QR_FAST, both scanners. The canvas is read back on every tick, so Chromium is told
+# so up front instead of warning and switching it over after the second readback; and
+# its size is set only when the camera's changes, because assigning `width` clears and
+# reallocates the backing store even when the value is the same.
+_QR_FAST_SCANNER_EDITS = (
+    ("c.getContext('2d')", "c.getContext('2d',{willReadFrequently:true})"),
+    ("c.width=v.videoWidth; c.height=v.videoHeight; ctx.drawImage(v,0,0,c.width,c.height);",
+     "if(c.width!==v.videoWidth||c.height!==v.videoHeight){ c.width=v.videoWidth;"
+     " c.height=v.videoHeight; }\n    ctx.drawImage(v,0,0,c.width,c.height);"),
+)
+
+# EMORI_QR_FAST, the kiosk landing only: it is the page that uploads frames to zxing-cpp
+# (POST /api/qr-frame), which reads QR-only from greyscale with the flag on.
+#
+# * The upload is pipelined: one in flight, the next as soon as it answers and
+#   QRCFG.zxms (300 ms) has passed, instead of one every 1.2 s. A reply that never comes
+#   frees the slot after 5 s, so the second reader can never stop for good.
+# * The scene gate keeps the idle kiosk's cost where it was (runbook G-QR6): once a
+#   1/16-subsampled mean of the whole frame has not moved by more than QRCFG.scene for
+#   QRCFG.zxquiet (10 s), uploads fall back to one every QRCFG.zxidle (1 s). Any change
+#   brings the fast cadence straight back. Whole frame, not the crop, so a badge held up
+#   off-centre counts as a change.
+# * jsQR stops trying inverted codes: zxing-cpp tries them on every upload, and a frame
+#   with no code costs jsQR up to twice as much with attemptBoth. The /identify page has
+#   no zxing upload, so it keeps attemptBoth.
+# * The telemetry for a zxing read reports the server's decode time instead of 0.
+_QR_FAST_KIOSK_EDITS = (
+    ("lit:num('qrlit',64,0,255), ms:num('qrms',100,0,2000)};",
+     "lit:num('qrlit',64,0,255), ms:num('qrms',100,0,2000),\n"
+     "          zxms:num('qrzxms',300,0,5000), zxidle:num('qrzxidle',1000,0,10000),\n"
+     "          zxquiet:num('qrzxquiet',10000,0,600000), scene:num('qrscene',4,0,255)};"),
+    ("let qrShotAt=0, qrShotOff=false;",
+     "let qrShotAt=0, qrShotOff=false, qrShotBusy=false, qrShotSeq=0;\n"
+     "// Scene gate: a frame mean that has not moved for QRCFG.zxquiet means nobody is\n"
+     "// holding anything up, and the uploads slow to QRCFG.zxidle (G-QR6).\n"
+     "let qrSceneRef=-1, qrSceneAt=0;\n"
+     "function qrScene(d){ let s=0,n=0; for(let i=0;i<d.length;i+=64){ s+=qrLuma(d,i); n++; }\n"
+     "  const m=n?s/n:0, now=(typeof performance!=='undefined')?performance.now():0;\n"
+     "  if(qrSceneRef<0||Math.abs(m-qrSceneRef)>QRCFG.scene){ qrSceneRef=m; qrSceneAt=now; } }"),
+    ("  // 1.2s while scanning: this channel is now the SECOND DECODER, not just debug.\n"
+     "  // zxing-cpp server-side reads hand-held phone badges (small, angled, daylight) that\n"
+     "  // jsQR in this page cannot.\n"
+     "  if(now-qrShotAt<1200) return;\n"
+     "  qrShotAt=now;",
+     "  // Pipelined: this channel is the SECOND DECODER (zxing-cpp server-side reads the\n"
+     "  // hand-held phone badges jsQR here cannot). One upload in flight, the next once it\n"
+     "  // answers and QRCFG.zxms has passed; a reply that never comes frees it after 5 s.\n"
+     "  if(qrShotBusy&&now-qrShotAt<5000) return;\n"
+     "  if(now-qrShotAt<((now-qrSceneAt>QRCFG.zxquiet)?QRCFG.zxidle:QRCFG.zxms)) return;\n"
+     "  qrShotAt=now; qrShotBusy=true; const seq=++qrShotSeq;\n"
+     "  // Only this upload's own end frees the slot: a late answer to one given up on must\n"
+     "  // not let a second upload start beside the one now in flight.\n"
+     "  const free=()=>{ if(seq===qrShotSeq) qrShotBusy=false; };"),
+    ("try{ cv.toBlob(b=>{ if(!b) return;",
+     "try{ cv.toBlob(b=>{ if(!b){ free(); return; }"),
+    ("range:(st&&st.range)||0,ms:0},true);",
+     "range:(st&&st.range)||0,ms:(d&&d.ms)||0},true);"),
+    ("      .catch(()=>{}); },\n    'image/jpeg', 0.7); }catch(e){ qrShotOff=true; }",
+     "      .catch(()=>{}).then(free); },\n"
+     "    'image/jpeg', 0.7); }catch(e){ qrShotOff=true; free(); }"),
+    ("const opt={inversionAttempts:'attemptBoth'};",
+     "const opt={inversionAttempts:'dontInvert'};"),
+    ("const r=qrLadder(ctx.getImageData(0,0,c.width,c.height).data,c.width,c.height,qrPass);",
+     "const fd=ctx.getImageData(0,0,c.width,c.height).data; qrScene(fd);\n"
+     "    const r=qrLadder(fd,c.width,c.height,qrPass);"),
+)
 
 # How long a page waits, at most, for the scan chime before it navigates. The chime is
 # under 300 ms (scripts/build_badge_chime.py); the rest is the WAV's own load.
@@ -1416,10 +1483,13 @@ _LANG_EPOCH_EDITS = (
 )
 
 
-def kiosk_landing_template(*, scan_ack: bool = False, lang_epoch: bool = False) -> str:
+def kiosk_landing_template(*, qr_fast: bool = False, scan_ack: bool = False,
+                           lang_epoch: bool = False) -> str:
     """VOICE_HTML with the badge-page flags that are on; VOICE_HTML itself with none."""
 
     edits: tuple = ()
+    if qr_fast:
+        edits += _QR_FAST_SCANNER_EDITS + _QR_FAST_KIOSK_EDITS
     if scan_ack:
         edits += _SCAN_ACK_KIOSK_EDITS
     if lang_epoch:
@@ -1427,10 +1497,12 @@ def kiosk_landing_template(*, scan_ack: bool = False, lang_epoch: bool = False) 
     return with_edits(VOICE_HTML, edits) if edits else VOICE_HTML
 
 
-def identify_template(*, scan_ack: bool = False) -> str:
+def identify_template(*, qr_fast: bool = False, scan_ack: bool = False) -> str:
     """IDENTIFY_HTML with the badge-page flags that are on; IDENTIFY_HTML itself with none."""
 
     edits: tuple = ()
+    if qr_fast:
+        edits += _QR_FAST_SCANNER_EDITS
     if scan_ack:
         edits += _SCAN_ACK_IDENTIFY_EDITS
     return with_edits(IDENTIFY_HTML, edits) if edits else IDENTIFY_HTML

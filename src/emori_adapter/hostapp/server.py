@@ -239,6 +239,34 @@ def _decoded_qr_payload(value: object) -> str | None:
     return value
 
 
+def _decode_qr_grey(jpeg: bytes) -> tuple[str, int]:
+    """EMORI_QR_FAST: one camera JPEG's QR payload (or ``''``) and the decode time in ms.
+
+    QR only, from a greyscale decode: the JPEG decoder is asked for luma alone (``draft``),
+    and zxing-cpp looks for one symbology instead of every 1D and 2D one, from one byte a
+    pixel instead of converting RGB itself. Measured off the robot on 720p badge frames:
+    about 3x faster than the default call, with the same reads. A badge here is a QR code,
+    which is also all the page's own jsQR reader can read. Missing libraries degrade to
+    ``''`` exactly as the default decoder does.
+    """
+
+    started = time.perf_counter()
+    try:
+        import io
+
+        import zxingcpp
+        from PIL import Image
+
+        image = Image.open(io.BytesIO(jpeg))
+        image.draft("L", image.size)
+        results = zxingcpp.read_barcodes(image.convert("L"),
+                                         formats=zxingcpp.BarcodeFormat.QRCode)
+        text = str(results[0].text) if results else ""
+    except Exception:  # noqa: BLE001 - a decode failure must never break the upload
+        text = ""
+    return text, round((time.perf_counter() - started) * 1000)
+
+
 class _ScanAck:
     """EMORI_SCAN_ACK: one acknowledging nod per badge claim the server accepted.
 
@@ -1505,9 +1533,10 @@ def _build_app(overrides: dict | None = None):
         else os.environ.get("EMORI_SCAN_GREETING", "0") == "1"
     )
     # Badge-page changes being proven on test robots, each off by default
-    # (docs/configuration.md). With both off the badge pages and the language reload are
-    # exactly what they were, and the two routes the scan acknowledgement adds do not
-    # exist.
+    # (docs/configuration.md). With all three off the badge pages, the qr-frame reply and
+    # the language reload are exactly what they were, and the two routes the scan
+    # acknowledgement adds do not exist.
+    qr_fast_on = os.environ.get("EMORI_QR_FAST", "0") == "1"
     scan_ack_on = os.environ.get("EMORI_SCAN_ACK", "0") == "1"
     lang_epoch_on = os.environ.get("EMORI_LANG_EPOCH", "0") == "1"
     scan_ack = _ScanAck()
@@ -2058,8 +2087,13 @@ def _build_app(overrides: dict | None = None):
         # in-page decoder reads nothing.
         if _qr_frame_enabled():
             _qr_frame["jpeg"] = body
-        decoded = await asyncio.to_thread(_decode_qr_jpeg, body)
-        out = {"ok": True, "bytes": len(body)}
+        if qr_fast_on:
+            # QR-only greyscale, and the decode time goes back to the page's telemetry.
+            decoded, decode_ms = await asyncio.to_thread(_decode_qr_grey, body)
+            out = {"ok": True, "bytes": len(body), "ms": decode_ms}
+        else:
+            decoded = await asyncio.to_thread(_decode_qr_jpeg, body)
+            out = {"ok": True, "bytes": len(body)}
         if decoded:
             out["decoded"] = decoded
         return out
@@ -2451,8 +2485,8 @@ def _build_app(overrides: dict | None = None):
     def _badge_template(build: Callable[..., str], base: str, **flags: bool) -> str:
         """A badge page with the flags that are on; ``base`` itself when none is.
 
-        An edit that no longer applies is a bug the flag's own tests catch; on a robot it
-        costs the flags, never the kiosk.
+        An edit that no longer applies is a bug tests/test_badge_page_flags.py catches; on
+        a robot it costs the flags, never the kiosk.
         """
 
         try:
@@ -2463,9 +2497,10 @@ def _build_app(overrides: dict | None = None):
             return base
 
     voice_template = _badge_template(pages.kiosk_landing_template, pages.VOICE_HTML,
-                                     scan_ack=scan_ack_on, lang_epoch=lang_epoch_on)
+                                     qr_fast=qr_fast_on, scan_ack=scan_ack_on,
+                                     lang_epoch=lang_epoch_on)
     identify_template = _badge_template(pages.identify_template, pages.IDENTIFY_HTML,
-                                        scan_ack=scan_ack_on)
+                                        qr_fast=qr_fast_on, scan_ack=scan_ack_on)
 
     @app.get("/", response_class=HTMLResponse)
     def voice_page():  # kiosk landing = verbal topic selection (screenless, no picker)
