@@ -202,9 +202,11 @@ class FakeNM:
         self.up_fails: dict[str, tuple[int, str]] = {}
 
     def add_profile(self, name: str, *, ssid: str | None = None, psk: str = "",
-                    hotspot: bool = False) -> None:
+                    hotspot: bool = False, key_mgmt: str | None = None,
+                    hidden: bool = False) -> None:
         self.profiles[name] = {"uuid": "uuid-%d" % (len(self.profiles) + 1),
-                               "ssid": ssid or name, "psk": psk, "hotspot": hotspot}
+                               "ssid": ssid or name, "psk": psk, "hotspot": hotspot,
+                               "key_mgmt": key_mgmt, "hidden": hidden}
 
     def connections_text(self) -> str:
         rows = [terse("Wired connection 1", "uuid-eth", "802-3-ethernet", "eth0")]
@@ -271,6 +273,10 @@ class FakeNM:
                 return _cmd_fail(10, "Error: unknown connection '%s'." % name)
             if name in self.up_fails:
                 return _cmd_fail(*self.up_fails[name])
+            if self.join_fails is not None and not self.profiles[name]["hotspot"]:
+                # The radio has left whatever it was on (the hotspot included) by then.
+                self.active = None
+                return _cmd_fail(*self.join_fails)
             self.active = name
             return _cmd_ok("Connection successfully activated\n")
         if args[:3] == ["connection", "delete", "id"] and len(args) == 4:
@@ -281,6 +287,22 @@ class FakeNM:
             if self.active == name:
                 self.active = None
             return _cmd_ok("Connection '%s' successfully deleted.\n" % name)
+        if args[:6] == ["connection", "add", "type", "wifi", "con-name", args[5] if len(args) > 5 else ""] \
+                and len(args) >= 8 and args[6] == "ssid":
+            name, ssid, rest = args[5], args[7], args[8:]
+            settings = dict(zip(rest[0::2], rest[1::2]))
+            if len(rest) % 2 or set(settings) - {"802-11-wireless.hidden", "wifi-sec.key-mgmt",
+                                                 "wifi-sec.psk"}:
+                self.unknown_root.append(argv)
+                return _cmd_fail(2, "Error: invalid argument.")
+            if "wifi-sec.psk" in settings and settings.get("wifi-sec.key-mgmt") not in (
+                    "wpa-psk", "sae"):
+                return _cmd_fail(2, "Error: 802-11-wireless-security.key-mgmt: property is "
+                                    "missing.")
+            self.add_profile(name, ssid=ssid, psk=settings.get("wifi-sec.psk", ""),
+                             key_mgmt=settings.get("wifi-sec.key-mgmt"),
+                             hidden=settings.get("802-11-wireless.hidden") == "yes")
+            return _cmd_ok("Connection '%s' (uuid-a) successfully added.\n" % name)
         if args[:3] == ["device", "wifi", "connect"] and len(args) in (4, 6):
             ssid = args[3]
             psk = args[5] if len(args) == 6 and args[4] == "password" else ""

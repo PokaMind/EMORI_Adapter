@@ -73,13 +73,14 @@ Cmnd_Alias EMORI_ADMIN_WIFI = \
     /usr/bin/nmcli connection up id *, \
     /usr/bin/nmcli connection delete id *
 
-# The calls that carry a Wi-Fi passphrase in argv: joining a network
-# (`device wifi connect <ssid> password <psk>`, exactly as the daemon's nmcli
-# package does it) and creating the Hotspot profile when none exists -- plus
+# The calls that carry a Wi-Fi passphrase in argv: creating a network's profile
+# with its security spelled out (`connection add type wifi con-name <ssid> ssid
+# <ssid> ... wifi-sec.psk <psk>`; `device wifi connect` cannot infer it while the
+# robot is its own hotspot), and creating the Hotspot profile when none exists -- plus
 # the AP rebrand's modify (also in EMORI_ADMIN_HOTSPOT), listed here so that
 # its psk is covered by the Defaults line below as well.
 Cmnd_Alias EMORI_ADMIN_WIFI_SECRET = \
-    /usr/bin/nmcli device wifi connect *, \
+    /usr/bin/nmcli connection add type wifi con-name *, \
     /usr/bin/nmcli device wifi hotspot con-name Hotspot ssid * password *, \
     /usr/bin/nmcli connection modify Hotspot *
 

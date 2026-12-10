@@ -182,16 +182,22 @@ def test_the_boot_scan_is_strict_like_the_daemons(nm):
 # --------------------------------------------------------------------------
 # connect
 # --------------------------------------------------------------------------
-def test_joining_a_new_network_creates_it_exactly_as_the_daemon_did(nm):
+_ADD = ["sudo", "-n", "nmcli", "connection", "add", "type", "wifi"]
+
+
+def test_joining_a_new_network_creates_it_with_its_security_spelled_out(nm):
     result = netman.request("POST", "/wifi/connect", params={"ssid": "Example Wi-Fi",
                                                              "password": PSK})
 
     assert result.ok and result.status == 200 and result.payload is None  # accepted
-    assert ["sudo", "-n", "nmcli", "device", "wifi", "connect", "Example Wi-Fi",
-            "password", PSK] in nm.calls
-    connect_index = nm.calls.index(["sudo", "-n", "nmcli", "device", "wifi", "connect",
-                                    "Example Wi-Fi", "password", PSK])
-    assert nm.timeouts[connect_index] > 90  # nmcli's own activation wait is 90 s
+    assert _ADD + ["con-name", "Example Wi-Fi", "ssid", "Example Wi-Fi",
+                   "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", PSK] in nm.calls
+    up = ["sudo", "-n", "nmcli", "connection", "up", "id", "Example Wi-Fi"]
+    assert nm.calls.index(up) > nm.calls.index(_ADD + ["con-name", "Example Wi-Fi", "ssid",
+                                                       "Example Wi-Fi", "wifi-sec.key-mgmt",
+                                                       "wpa-psk", "wifi-sec.psk", PSK])
+    assert nm.timeouts[nm.calls.index(up)] > 90  # nmcli's own activation wait is 90 s
+    assert not any(c[3:6] == ["device", "wifi", "connect"] for c in nm.root_calls())
     assert nm.active == "Example Wi-Fi"
     assert netman.last_error() is None
     assert netman.request("GET", "/wifi/status").payload["mode"] == "wlan"
@@ -200,7 +206,96 @@ def test_joining_a_new_network_creates_it_exactly_as_the_daemon_did(nm):
 def test_an_open_network_is_joined_without_a_password_argument(nm):
     netman.request("POST", "/wifi/connect", params={"ssid": "Guest", "password": ""})
 
-    assert ["sudo", "-n", "nmcli", "device", "wifi", "connect", "Guest"] in nm.calls
+    assert _ADD + ["con-name", "Guest", "ssid", "Guest"] in nm.calls
+    assert nm.active == "Guest"
+
+
+def test_a_password_typed_for_a_network_the_scan_showed_open_is_not_used(nm):
+    netman.request("POST", "/wifi/connect", params={"ssid": "Guest", "password": PSK})
+
+    assert _ADD + ["con-name", "Guest", "ssid", "Guest"] in nm.calls
+    assert all(PSK not in arg for call in nm.calls for arg in call)
+
+
+def test_on_the_hotspot_a_new_wpa2_network_is_joined_with_its_key_management(nm):
+    """2026-12-10, robot 2: `device wifi connect` from the hotspot failed with
+    "802-11-wireless-security.key-mgmt: property is missing"."""
+    nm.add_profile("Hotspot", hotspot=True)
+    nm.active = "Hotspot"
+
+    netman.request("POST", "/wifi/connect", params={"ssid": "Example Wi-Fi", "password": PSK})
+
+    assert nm.active == "Example Wi-Fi" and netman.last_error() is None
+    assert nm.profiles["Example Wi-Fi"]["key_mgmt"] == "wpa-psk"
+
+
+@pytest.mark.parametrize("security,expected", [
+    ("WPA2", "wpa-psk"), ("WPA1 WPA2", "wpa-psk"), ("WPA2 WPA3", "wpa-psk"),
+    ("WPA3", "sae"), (None, "wpa-psk"),
+])
+def test_the_key_management_follows_what_the_scan_showed(security, expected):
+    assert netman.key_mgmt_for(security, PSK) == expected
+
+
+def test_an_open_network_never_seen_is_joined_without_security():
+    assert netman.key_mgmt_for(None, "") is None
+    assert netman.key_mgmt_for("", "") is None
+    assert netman.key_mgmt_for("OWE", "") == "owe"
+
+
+def test_an_enterprise_network_is_refused_in_words_and_the_hotspot_comes_back(nm):
+    nm.scan.append((" ", "Hospital-Staff", "AA:BB:CC:DD:EE:07", 77, "WPA2 802.1X"))
+    nm.add_profile("Hotspot", hotspot=True)
+    nm.active = "Hotspot"
+
+    netman.request("POST", "/wifi/connect", params={"ssid": "Hospital-Staff", "password": PSK})
+
+    assert "WPA-Enterprise" in netman.last_error()
+    assert "Hospital-Staff" not in nm.profiles
+    assert nm.active == "Hotspot"
+    assert not any(c[3:5] == ["connection", "add"] for c in nm.root_calls())
+
+
+def test_a_network_no_scan_ever_showed_is_joined_as_a_hidden_one(nm):
+    netman.request("POST", "/wifi/connect", params={"ssid": "Back Office", "password": PSK})
+
+    assert _ADD + ["con-name", "Back Office", "ssid", "Back Office",
+                   "802-11-wireless.hidden", "yes",
+                   "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", PSK] in nm.calls
+
+
+def test_a_scan_on_the_hotspot_still_lists_the_networks_seen_before_it(nm):
+    assert "Example Wi-Fi" in netman.request("POST", "/wifi/scan_and_list").payload
+    nm.add_profile("Hotspot", hotspot=True)
+    nm.active = "Hotspot"
+    nm.scan = []  # NetworkManager does not scan while it is an access point
+
+    listed = netman.request("POST", "/wifi/scan_and_list").payload
+
+    assert listed[:2] == ["Example Wi-Fi", "Lab:5GHz"] and "Guest" in listed
+
+
+def test_the_security_seen_before_the_hotspot_is_used_when_the_list_has_none(nm):
+    nm.scan = [(" ", "Office", "AA:BB:CC:DD:EE:08", 60, "WPA3")]
+    netman.request("POST", "/wifi/scan_and_list")
+    nm.add_profile("Hotspot", hotspot=True)
+    nm.active = "Hotspot"
+    nm.scan = []
+
+    netman.request("POST", "/wifi/connect", params={"ssid": "Office", "password": PSK})
+
+    assert nm.profiles["Office"]["key_mgmt"] == "sae" and not nm.profiles["Office"]["hidden"]
+
+
+def test_a_scan_is_taken_before_the_hotspot_comes_up(nm):
+    nm.add_profile("Hotspot", hotspot=True)
+
+    netman.request("POST", "/wifi/setup_hotspot")
+
+    calls = nm.root_calls()
+    assert calls.index(["sudo", "-n", "nmcli", "device", "wifi", "rescan"]) < calls.index(
+        ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"])
+    assert netman.seen_networks()[0][:1] == ["Example Wi-Fi"]
 
 
 def test_a_saved_network_is_brought_up_and_the_new_password_is_not_used(nm):
@@ -238,9 +333,10 @@ def test_a_failed_join_keeps_the_error_deletes_the_profile_and_brings_the_hotspo
     assert netman.request("GET", "/wifi/error").payload == {
         "error": "Connection activation failed"}
     assert "Example Wi-Fi" not in nm.profiles
-    assert nm.root_calls()[-2:] == [
-        ["sudo", "-n", "nmcli", "connection", "delete", "id", "Example Wi-Fi"],
-        ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]]
+    calls = nm.root_calls()
+    delete = ["sudo", "-n", "nmcli", "connection", "delete", "id", "Example Wi-Fi"]
+    assert calls[-1] == ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]
+    assert delete in calls and calls.index(delete) < len(calls) - 1
     assert nm.active == "Hotspot"
     assert netman.request("GET", "/wifi/status").payload["mode"] == "hotspot"
 
@@ -264,9 +360,9 @@ def test_a_failed_join_whose_profile_cannot_be_deleted_still_brings_the_hotspot_
 
     netman.request("POST", "/wifi/connect", params={"ssid": "Example Wi-Fi", "password": PSK})
 
-    assert nm.root_calls()[-2:] == [
-        ["sudo", "-n", "nmcli", "connection", "delete", "id", "Example Wi-Fi"],
-        ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]]
+    calls = nm.root_calls()
+    assert ["sudo", "-n", "nmcli", "connection", "delete", "id", "Example Wi-Fi"] in calls
+    assert calls[-1] == ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]
     assert nm.active == "Hotspot"
     # The operator is shown why the JOIN failed, not the cleanup's trouble.
     assert netman.last_error() == "Connection activation failed"
@@ -300,8 +396,7 @@ def test_nmcli_saying_failed_with_exit_zero_is_still_a_failure(nm, monkeypatch):
     real = nm._root
 
     def lying(argv, args):
-        if args[:3] == ["device", "wifi", "connect"]:
-            nm.add_profile(args[3])
+        if args[:3] == ["connection", "up", "id"] and args[3] == "Example Wi-Fi":
             return probes.Cmd(ok=True, ran=True,
                               stdout="Error: Connection activation failed: (7) Secrets\n")
         return real(argv, args)
@@ -411,6 +506,9 @@ def test_forgetting_the_live_network_falls_back_to_the_hotspot(nm):
 
     assert nm.root_calls() == [
         ["sudo", "-n", "nmcli", "connection", "delete", "id", "Example Wi-Fi"],
+        # the site's networks, seen while the radio is still free to scan
+        ["sudo", "-n", "nmcli", "device", "wifi", "rescan"],
+        ["sudo", "-n", "nmcli", "-t", "-f", netman.WIFI_LIST_FIELDS, "device", "wifi", "list"],
         ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]]
     assert nm.active == "Hotspot"
 
@@ -424,7 +522,10 @@ def test_setup_hotspot_reuses_the_existing_profile_whatever_is_passed(nm):
     netman.request("POST", "/wifi/setup_hotspot",
                    params={"ssid": "other", "password": "other-passphrase"})
 
-    assert nm.root_calls() == [["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]]
+    # A scan first (the radio is still free), then the existing profile, as it is.
+    assert nm.root_calls()[-1] == ["sudo", "-n", "nmcli", "connection", "up", "id", "Hotspot"]
+    assert all(c[3:5] in (["device", "wifi"], ["-t", "-f"]) for c in nm.root_calls()[:-1])
+    assert all("other-passphrase" not in arg for c in nm.calls for arg in c)
 
 
 def test_setup_hotspot_creates_the_profile_with_the_identity_it_was_given(nm):
@@ -565,11 +666,12 @@ def test_the_password_is_never_logged_kept_or_returned(nm, caplog):
     assert PSK not in repr(accepted) and PSK not in repr(error) and PSK not in repr(status)
     assert PSK not in (netman.last_error() or "")
     assert "***" in netman.last_error()
-    # In argv only where the daemon's own nmcli package put it -- the one call the
-    # sudoers fragment keeps out of sudo's log.
+    # In argv only in the profile's creation -- the one call the sudoers fragment
+    # keeps out of sudo's log.
     carrying = [call for call in nm.calls if any(PSK in arg for arg in call)]
-    assert carrying == [["sudo", "-n", "nmcli", "device", "wifi", "connect", "Example Wi-Fi",
-                         "password", PSK]]
+    assert carrying == [["sudo", "-n", "nmcli", "connection", "add", "type", "wifi",
+                         "con-name", "Example Wi-Fi", "ssid", "Example Wi-Fi",
+                         "wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", PSK]]
     assert all(_matches(call, _aliases()["EMORI_ADMIN_WIFI_SECRET"]) for call in carrying)
 
 

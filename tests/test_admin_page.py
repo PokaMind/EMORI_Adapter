@@ -173,7 +173,8 @@ def test_the_pokamind_tab_reads_only_fields_the_hostapp_status_sends():
 # "HTTP 404", "http 404", "http_404", a bare 404 -- but not the http:// of a URL.
 _STATUS_CODE = re.compile(r"(?i:\bhttp[ _]?[0-9]{3}\b)|\bHTTP [0-9]|\b404\b")
 _AP = "EMORI-Setup"
-_NMCLI = 'sudo nmcli device wifi connect "<SSID>" password "<password>"'
+_NMCLI = ('sudo nmcli connection add type wifi con-name "<SSID>" ssid "<SSID>" '
+          'wifi-sec.key-mgmt wpa-psk wifi-sec.psk "<password>" && sudo nmcli connection up id "<SSID>"')
 _RESTART = "sudo systemctl restart emori-admin"
 
 

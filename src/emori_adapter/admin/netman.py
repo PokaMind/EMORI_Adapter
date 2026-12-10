@@ -13,8 +13,8 @@ the difference:
 * every mutation is a background thread behind ONE busy lock -- a second
   mutation while it is held answers 409, ``/wifi/status`` reads ``busy`` --
   and a 200 means "accepted", never "connected";
-* ``connect``: create the profile (``nmcli device wifi connect``) when it does not
-  exist, else bring it up (the password is then NOT used, as on the daemon); on
+* ``connect``: create the profile (``nmcli connection add``, its security spelled out
+  from the scan, then ``connection up``) when it does not exist, else bring it up (the password is then NOT used, as on the daemon); on
   failure keep the error, DELETE that profile and fall back to the hotspot (the
   fallback still runs when the delete fails);
 * ``forget``: 400 for ``Hotspot``, 404 for an unknown name, falls back to the
@@ -39,8 +39,8 @@ EVERY call as ``sudo nmcli`` with ``LANG=C`` and no timeout):
 * ``LANG``/``LC_ALL=C.UTF-8``: untranslated messages like the package's ``C``,
   but an SSID with a non-ASCII character survives the round trip.
 * Every call is bounded (an activation gets 120 s: nmcli itself waits up to 90).
-* The Wi-Fi password travels in argv, exactly as the package passes it
-  (``device wifi connect <ssid> password <psk>``).  ``nmcli --ask`` with the psk
+* The Wi-Fi password travels in argv, as the package passed it
+  (here ``connection add ... wifi-sec.psk <psk>``).  ``nmcli --ask`` with the psk
   on stdin would keep it out of argv, but whether nmcli reads a piped stdin
   depends on the NetworkManager version, and a join that
   silently ignores the password is worse than the exposure.  What is done
@@ -152,13 +152,25 @@ def delete_argv(name: str) -> list[str]:
     return root_argv("connection", "delete", "id", name)
 
 
-def connect_argv(ssid: str, password: str) -> list[str]:
-    if password:
-        return root_argv("device", "wifi", "connect", ssid, "password", password)
-    # An open network. The daemon passes `password ""` here; nmcli has nothing
-    # to do with an empty key on an open AP, and on a protected one it is an
-    # invalid psk -- leaving it out gives nmcli's own clearer error instead.
-    return root_argv("device", "wifi", "connect", ssid)
+def add_argv(ssid: str, key_mgmt: Optional[str], password: str, *,
+             hidden: bool = False) -> list[str]:
+    """Create a Wi-Fi profile with its security spelled out, never inferred.
+
+    ``device wifi connect`` asks NetworkManager to infer the security from its
+    scan list, and while the robot is its own hotspot there is no fresh scan:
+    it failed with "802-11-wireless-security.key-mgmt: property is missing" on
+    a WPA2 network the list did show (2026-12-10, robot 2) -- the one join the
+    on-site flow exists for. Brought up afterwards with :func:`up_argv`.
+    """
+
+    args = ["connection", "add", "type", "wifi", "con-name", ssid, "ssid", ssid]
+    if hidden:
+        args += ["802-11-wireless.hidden", "yes"]
+    if key_mgmt == "owe":
+        args += ["wifi-sec.key-mgmt", "owe"]
+    elif key_mgmt:
+        args += ["wifi-sec.key-mgmt", key_mgmt, "wifi-sec.psk", password]
+    return root_argv(*args)
 
 
 def hotspot_argv(ssid: str, password: str) -> list[str]:
@@ -186,7 +198,9 @@ def privileged_argvs() -> list[list[str]]:
 
     placeholder = PRIVILEGE_PLACEHOLDER
     return [rescan_argv(), wifi_list_argv(), up_argv(HOTSPOT), delete_argv(placeholder),
-            connect_argv(placeholder, placeholder), hotspot_argv(placeholder, placeholder)]
+            add_argv(placeholder, "wpa-psk", placeholder),
+            add_argv(placeholder, None, "", hidden=True),
+            hotspot_argv(placeholder, placeholder)]
 
 
 def list_argv(argv: list[str]) -> list[str]:
@@ -338,6 +352,71 @@ def parse_wifi_list(text: str) -> list[tuple[str, int]]:
     return rows
 
 
+def parse_wifi_security(text: str) -> dict[str, str]:
+    """``ssid -> SECURITY`` from the same list, the strongest row's for a repeated SSID."""
+
+    best: dict[str, tuple[int, str]] = {}
+    for line in (text or "").splitlines():
+        fields = split_terse(line) if line.strip() else []
+        if len(fields) < 9 or fields[1] in HIDDEN_SSIDS:
+            continue
+        try:
+            signal = int(fields[7])
+        except ValueError:
+            signal = -1
+        if fields[1] not in best or signal > best[fields[1]][0]:
+            best[fields[1]] = (signal, fields[8].strip())
+    return {ssid: security for ssid, (_signal, security) in best.items()}
+
+
+# The networks last seen with a radio free to scan: NetworkManager does not scan while
+# the robot is its own hotspot, which is exactly when the operator's phone asks, so the
+# list (and each network's security) seen before the hotspot came up is kept here.
+_seen_lock = threading.Lock()
+_seen_ssids: list[str] = []
+_seen_security: dict[str, str] = {}
+
+
+def _remember(text: str) -> list[str]:
+    ssids = ssids_by_signal(parse_wifi_list(text))
+    security = parse_wifi_security(text)
+    with _seen_lock:
+        if ssids:
+            _seen_ssids[:] = ssids
+            _seen_security.update(security)
+    return ssids
+
+
+def seen_networks() -> tuple[list[str], dict[str, str]]:
+    with _seen_lock:
+        return list(_seen_ssids), dict(_seen_security)
+
+
+def key_mgmt_for(security: Optional[str], password: str) -> Optional[str]:
+    """NetworkManager's key-mgmt for a network that showed ``security`` in a scan.
+
+    ``None`` is an open network: one a scan showed with no security (a password typed for
+    it anyway is not used), or one never seen in a scan (hidden, typed by hand) joined with
+    no password. Never seen and a password given is WPA-PSK.
+    """
+
+    flags = (security or "").replace("--", "").split()
+    if security is not None and not flags:
+        return None
+    if any(flag.startswith("802.1X") for flag in flags):
+        raise NmcliError(
+            "This network signs in with a user name and password (WPA-Enterprise / 802.1X); "
+            "ask the site for a network with a single password for devices",
+            "enterprise_unsupported")
+    if "OWE" in flags and not password:
+        return "owe"
+    if not password:
+        return None
+    if flags and all(flag.startswith("WPA3") for flag in flags):
+        return "sae"
+    return "wpa-psk"
+
+
 def ssids_by_signal(rows: list[tuple[str, int]]) -> list[str]:
     """Strongest first, each SSID once, hidden networks left out."""
 
@@ -369,7 +448,14 @@ def scan(*, strict: bool = False) -> list[str]:
             raise refused
         log.info("wifi rescan refused (%s); listing the networks NetworkManager "
                  "already knows", refused)
-    return ssids_by_signal(parse_wifi_list(_exec(wifi_list_argv(), LIST_TIMEOUT_S)))
+    text = _exec(wifi_list_argv(), LIST_TIMEOUT_S)
+    if rescan.ok and _mode_of(wifi_connections()) != "hotspot":
+        return _remember(text)
+    # No fresh scan (the robot is its own hotspot): what NetworkManager still lists, then
+    # what was seen before the hotspot came up.
+    listed = ssids_by_signal(parse_wifi_list(text))
+    remembered, _security = seen_networks()
+    return listed + [ssid for ssid in remembered if ssid not in listed]
 
 
 def _mode_of(connections: list[Connection]) -> str:
@@ -454,7 +540,10 @@ def setup_connection(name: str, ssid: str, password: str, *,
             _exec(hotspot_argv(ssid, password), ACTIVATE_TIMEOUT_S, secret=password)
             return
         log.info("no saved profile for that network: creating it")
-        out = _exec(connect_argv(ssid, password), ACTIVATE_TIMEOUT_S, secret=password)
+        security, hidden = _security_of(ssid)
+        _exec(add_argv(ssid, key_mgmt_for(security, password), password, hidden=hidden),
+              DELETE_TIMEOUT_S, secret=password)
+        out = _exec(up_argv(name), ACTIVATE_TIMEOUT_S, secret=password)
         if "Connection activation failed:" in out:
             # nmcli can print this and still exit 0; the package treats it as a
             # failure, and so does this.
@@ -467,12 +556,43 @@ def setup_connection(name: str, ssid: str, password: str, *,
     log.info("that profile is already the active connection")
 
 
+def _security_of(ssid: str) -> tuple[Optional[str], bool]:
+    """(the SECURITY a scan showed for ``ssid``, whether it was never seen at all).
+
+    NetworkManager's own list first (cached even on the hotspot), then what was seen
+    before the hotspot came up. A network in neither is joined as a hidden one.
+    """
+
+    try:
+        listed = parse_wifi_security(_exec(wifi_list_argv(), LIST_TIMEOUT_S))
+    except NmcliError:
+        listed = {}
+    if ssid in listed:
+        return listed[ssid], False
+    _ssids, remembered = seen_networks()
+    if ssid in remembered:
+        return remembered[ssid], False
+    return None, True
+
+
 def remove_connection(name: str) -> None:
     if any(c.name == name for c in wifi_connections()):
         _exec(delete_argv(name), DELETE_TIMEOUT_S)
 
 
+def _scan_before_hotspot() -> None:
+    """The last chance to see the site's networks until the hotspot is down again."""
+
+    if _mode_of(wifi_connections()) == "hotspot":
+        return
+    try:
+        scan()
+    except NmcliError as e:
+        log.info("no scan before the hotspot (%s)", e)
+
+
 def _fall_back_to_hotspot() -> None:
+    _scan_before_hotspot()
     ssid, password = hotspot_identity()
     setup_connection(HOTSPOT, ssid, password, is_hotspot=True)
 
@@ -520,6 +640,7 @@ def _forget_worker(name: str) -> None:
 def _hotspot_worker(ssid: str, password: str) -> None:
     try:
         _set_error(None)
+        _scan_before_hotspot()
         setup_connection(HOTSPOT, ssid, password, is_hotspot=True)
         log.info("hotspot is up")
     except NmcliError as e:

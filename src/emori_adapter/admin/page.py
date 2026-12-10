@@ -1307,6 +1307,8 @@ var BACKEND_WHY={
   'read or changed from here.',
  nmcli_failed:'NetworkManager refused the request.',
  nmcli_timeout:'NetworkManager did not answer in time.',
+ enterprise_unsupported:'This network signs in with a user name and password (WPA-Enterprise). '+
+  'Ask the site for a Wi-Fi network with one password for devices.',
  worker_failed:'The admin service could not start the Wi-Fi change.',
  alsa_missing:'The sound tools (ALSA) are not installed on this robot, so the volume cannot '+
   'be read or set.',
@@ -1345,7 +1347,8 @@ function recoverySteps(area,code){
   steps.push({t:ap?'If your phone can see the robot\\'s own Wi-Fi "'+ap+'", join it and open':
    'If your phone can see the robot\\'s own Wi-Fi (its hotspot), join it and open',c:AP_URL});
   steps.push({t:'Or put the robot on the site Wi-Fi by hand over SSH (Ethernet, or any network '+
-   'it is still on):',c:'sudo nmcli device wifi connect "<SSID>" password "<password>"'});
+   'it is still on):',c:'sudo nmcli connection add type wifi con-name "<SSID>" ssid "<SSID>" '+
+   'wifi-sec.key-mgmt wpa-psk wifi-sec.psk "<password>" && sudo nmcli connection up id "<SSID>"'});
  }
  if(code==='route_missing'||code==='http_404'){
   // The one setting that sends this service to routes a v2 robot does not have.
