@@ -35,6 +35,13 @@ _AVGS = (None, 0.0, 0.3, 0.565, 0.6, 0.9, 1.0)
 _STYLES = (*COMM_STYLES, None, "", "not-a-style", "still", "withdrawing")
 
 
+@pytest.fixture(autouse=True)
+def _flag_unset(monkeypatch):
+    """Each test starts from the shipped default (off); the ones that need it on say so."""
+
+    monkeypatch.delenv("EMORI_EARLY_SUMMARY", raising=False)
+
+
 # --- the flag ------------------------------------------------------------------------
 
 
