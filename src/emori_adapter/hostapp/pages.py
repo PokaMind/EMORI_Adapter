@@ -1449,9 +1449,11 @@ function frameFinished(){ frameDone=true; if(over) retireFrame(); }
   let gone=false; const go=()=>{ if(gone) return; gone=true; stopSpeech(); location.href='/'; };
   say(spoken, ()=>setTimeout(go,300)); setTimeout(go, sayMaxMs(spoken)+1500); }""",
      """  let gone=false; const go=()=>{ if(gone) return; gone=true; stopSpeech(); location.href='/'; };
-  // An ending already spoken is waited out, never said again. A session the robot
-  // finalized on its own (a frame that never answered) brings its summary along.
-  if(endingSpoken||(h&&h.spoken)){ leaveWhenQuiet(go); return; }
+  // An ending this page already spoke is waited out, never said again. A session the robot
+  // finalized on its own (a frame that never answered) brings its summary along, and so
+  // does one whose 'received' answer never reached this page (`h.spoken` is the server's
+  // side only): it is said now rather than not at all.
+  if(endingSpoken){ leaveWhenQuiet(go); return; }
   if(!line&&h&&h.summary){ sayEnding([h.ack,h.summary].filter(Boolean).join(' '),h.lang);
     leaveWhenQuiet(go); return; }
   stopSpeech();

@@ -2134,8 +2134,9 @@ def _build_app(overrides: dict | None = None):
     def _home_summary() -> dict:
         """EMORI_EARLY_SUMMARY: what a page sent home should say, from the last finalize.
 
-        ``spoken`` says the page already spoke this ending (the frame acknowledged it);
-        otherwise ``ack`` + ``summary`` are the pre-rendered line it speaks on the way home.
+        ``spoken`` says this ending was already handed to the page (the frame acknowledged
+        it); a page that did speak it waits it out, and one that never got that answer says
+        ``ack`` + ``summary``, the pre-rendered line, on the way home.
         A session that exchanged nothing has no summary to give: the page keeps its own
         completion line.
         """

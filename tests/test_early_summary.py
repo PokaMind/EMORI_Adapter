@@ -1005,6 +1005,31 @@ def test_replay_a_robot_finalize_speaks_the_summary_on_the_way_home(monkeypatch,
 
 
 @node
+def test_replay_home_speaks_an_ending_the_page_never_received(monkeypatch, tmp_path,
+                                                              _roster):
+    """The server handed the ending out ('spoken'), but that answer never reached this page:
+    it is said on the way home rather than not at all, and only once."""
+
+    client = _kiosk(monkeypatch, tmp_path, early=True)
+    with client:
+        page = _open(client)
+        driver = client.app.state.driver
+        _cycle(client, **_UTTERANCE)
+        assert _cycle(client, **_RECEIVED)["ending"] is True       # answer lost on the way
+        with driver._lock:
+            driver._finalize_locked(results=None, end_reason="end_local_fallback")
+        home = client.get("/api/pending-cmd").json()
+    assert home["spoken"] is True and home["summary"]
+
+    report = _replay(tmp_path, page, [_UTTERANCE, 20000],
+                     sticky={"at": 12000, "answer": home}, audioMs=3000)
+    ending = [t for t in report["tts"] if t["at"] >= 12000]
+    assert [(t["text"], t["cacheOnly"]) for t in ending] == \
+        [(home["ack"] + " " + home["summary"], True)]
+    assert report["hrefAt"] == ending[0]["at"] + 3000 + 600
+
+
+@node
 def test_replay_no_browser_voice_ends_the_line_at_once(monkeypatch, tmp_path, _roster):
     client = _kiosk(monkeypatch, tmp_path, early=True)
     with client:
