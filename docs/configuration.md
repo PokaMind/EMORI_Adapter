@@ -509,6 +509,42 @@ carries results and lands within this many seconds of the finalize. 0 = never sa
 
 Shipped in `.env.example` as `EMORI_LATE_COMPLETION_S=300`.
 
+### `EMORI_EARLY_SUMMARY`
+
+```text
+1 = session endings are fast and always audible. DEFAULT 0 = every ending works exactly
+as before (the summary is spoken only after Pokamind's completion, synthesized then).
+With 1:
+  - The spoken summary is three pre-rendered sentences: a fixed opener, one plain-word
+    phrase for the measured communication style, and one tip. Nothing camera-derived is
+    spoken. Piper renders every such sentence (both kiosk languages), the end
+    acknowledgements and the "session did not start" line at boot, never between
+    sessions; at the end /api/tts?cache_only=1 only joins cached audio and answers 404
+    at once if any sentence is missing (the page then says the short "session over" line).
+  - When the session acknowledges an end (pokamind_session_end_progress step "received"),
+    the robot plays its farewell and says a short acknowledgement plus the summary while
+    Pokamind finishes its analysis; the completion is then not spoken a second time.
+    Nothing is spoken while the roleplay is live before that acknowledgement.
+  - A robot-side end (watchdog, walk-away, presence) nods a soft "winding down" at once.
+    Its grace is EMORI_END_GRACE_TALKED_S only if the session acknowledged; otherwise
+    EMORI_END_GRACE_S from the session's last message (never later than before). The
+    local fallback hands the summary to the page, which speaks it on the way home.
+  - The session iframe is retired right away on a failed completion, about 5 s after a
+    successful one (it still sends the webhook and the results email), or at once when
+    the session reports it is done; the page goes home 600 ms after both the last word
+    and that (the 30 s cap stays). A browser with no voice of its own no longer waits
+    out a silent fallback.
+The emailed and FIWARE summary text is unchanged.
+```
+
+Shipped in `.env.example` as `EMORI_EARLY_SUMMARY=0`. For a silent learner (spoken
+check-ins at about 12 s and 22 s of silence, the end at about 30 s, then the goodbye and
+summary) a test robot can pair it with `EMORI_REPROMPT_SPOKEN=1`,
+`EMORI_TURN_REPROMPT_S=12`, `EMORI_TURN_FIRST_REPROMPT_S=12`,
+`EMORI_TURN_REPROMPT_EVERY_S=10`, `EMORI_TURN_MAX_REPROMPTS=2`, `EMORI_TURN_CEILING_S=30`,
+`EMORI_TURN_FIRST_CEILING_S=30`, `EMORI_TURN_PRESENT_SILENCE_S=30` and
+`EMORI_TURN_PRESENT_QUIET_S=30` (none of those defaults change).
+
 ### `EMORI_SESSION_START_MS`, `EMORI_SESSION_START_S`
 
 ```text
