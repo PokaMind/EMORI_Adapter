@@ -1000,6 +1000,239 @@ _TIPS = {
 }
 
 
+def early_summary_enabled() -> bool:
+    """``EMORI_EARLY_SUMMARY=1``: the ending is spoken from pre-rendered sentences, early.
+
+    Off by default. With it off every ending works exactly as before: the summary is the
+    stored text above, spoken only after Pokamind's completion. See docs/configuration.md.
+    """
+
+    return (os.environ.get("EMORI_EARLY_SUMMARY", "") or "").strip() == "1"
+
+
+# What the robot SAYS at the end with EMORI_EARLY_SUMMARY=1: three sentences, each one a
+# member of a finite set, so every sentence can be rendered by Piper once at boot and the
+# end of a session only joins cached WAVs. A fresh synthesis there took 8-15 s on a loaded
+# CM4 and the page had stopped waiting, so the summary was silent.
+#
+# A fixed opener, one plain-word phrase for the session's most frequent communication
+# style, and one tip chosen by that style. Nothing camera-derived is spoken: no
+# engagement or attention figure, and the two styles that describe only what the camera
+# sees ("still", "withdrawing") get the generic phrase, like an unknown or unmeasured style.
+# The stored text (results email, FIWARE) is _SUMMARY_TEXT above, unchanged.
+_SPOKEN_OPENER = {
+    "en": "That's the end of our practice.",
+    "ca": "Hem acabat la pràctica.",
+}
+_SPOKEN_STYLE_GENERIC = {
+    "en": "Thanks for taking the time.",
+    "ca": "Gràcies per dedicar-hi el temps.",
+}
+_SPOKEN_STYLE = {
+    "en": {
+        "direct": "You said things plainly and clearly.",
+        "pausing": "You took pauses while you spoke.",
+        "energetic": "You spoke with a lot of energy.",
+        "quiet": "You spoke quite softly.",
+        "abrupt": "You sometimes came in quickly while the other person was talking.",
+        "steady": "You kept a steady pace.",
+        "rapid": "You spoke at a quick pace.",
+        "mirroring": "You picked up the other person's words and tone.",
+        "firm": "You sounded firm and settled.",
+        "reserved": "You mostly answered when you were asked.",
+        "complimentary": "You offered words of praise.",
+        "acknowledging": "You showed you were following along.",
+        "planning": "You talked about next steps.",
+        "paced": "You took a moment before replying.",
+        "investigative": "You asked a lot of questions.",
+        "casual-toned": "You kept the tone relaxed and informal.",
+        "muted": "You kept your voice quite level.",
+        "brief": "You kept your answers short.",
+        "lively": "Your voice was lively and expressive.",
+        "neutral": "You kept a calm, even tone.",
+        "measured": "You slowed down as the conversation went on.",
+        "ambiguous": "You left some questions open.",
+        "exploratory": "You explored ideas with open questions.",
+        "evaluative": "You weighed up the options.",
+        "softening": "You put things gently.",
+        "sudden": "Your pace or volume sometimes changed suddenly.",
+        "analytical": "You backed up your points with reasons.",
+        "smooth": "You took turns smoothly.",
+        "corrective": "You corrected points along the way.",
+    },
+    "ca": {
+        "direct": "Has dit les coses de manera clara i directa.",
+        "pausing": "Has fet pauses mentre parlaves.",
+        "energetic": "Has parlat amb molta energia.",
+        "quiet": "Has parlat força fluix.",
+        "abrupt": "De vegades has intervingut de cop mentre l'altra persona parlava.",
+        "steady": "Has mantingut un ritme constant.",
+        "rapid": "Has parlat a un ritme ràpid.",
+        "mirroring": "Has recollit les paraules i el to de l'altra persona.",
+        "firm": "Has sonat ferm i segur.",
+        "reserved": "Sobretot has respost quan t'han preguntat.",
+        "complimentary": "Has fet comentaris positius i elogis.",
+        "acknowledging": "Has mostrat que seguies la conversa.",
+        "planning": "Has parlat dels passos següents.",
+        "paced": "T'has pres un moment abans de respondre.",
+        "investigative": "Has fet moltes preguntes.",
+        "casual-toned": "Has mantingut un to relaxat i informal.",
+        "muted": "Has mantingut la veu força uniforme.",
+        "brief": "Has donat respostes curtes.",
+        "lively": "La teva veu ha estat viva i expressiva.",
+        "neutral": "Has mantingut un to tranquil i uniforme.",
+        "measured": "Has anat més a poc a poc a mesura que avançava la conversa.",
+        "ambiguous": "Has deixat algunes preguntes obertes.",
+        "exploratory": "Has explorat idees amb preguntes obertes.",
+        "evaluative": "Has valorat les diferents opcions.",
+        "softening": "Has dit les coses amb delicadesa.",
+        "sudden": "De vegades el ritme o el volum han canviat de cop.",
+        "analytical": "Has argumentat els teus punts amb raons.",
+        "smooth": "Has pres els torns amb fluïdesa.",
+        "corrective": "Has corregit alguns punts pel camí.",
+    },
+}
+# The tip follows the style, never a camera figure. "habit" is the one that is true of any
+# practice, for a style that says nothing (generic, unknown, unmeasured).
+_SPOKEN_TIPS = {
+    "en": {
+        "question": "Next time, try one more open question.",
+        "pause": "Next time, try pausing for a moment before you reply.",
+        "more": "Next time, try saying a little more about what you think.",
+        "reflect": "Next time, try summing up what you heard before you move on.",
+        "habit": "Short, regular conversations are what build the habit - come back soon.",
+    },
+    "ca": {
+        "question": "La propera vegada, prova una pregunta oberta més.",
+        "pause": "La propera vegada, prova de fer una pausa abans de respondre.",
+        "more": "La propera vegada, prova d'explicar una mica més el que penses.",
+        "reflect": "La propera vegada, prova de resumir el que has sentit abans de continuar.",
+        "habit": "Les converses curtes i regulars són les que creen l'hàbit: torna aviat.",
+    },
+}
+_STYLE_TIP = {
+    **dict.fromkeys(("mirroring", "acknowledging", "complimentary", "softening", "smooth",
+                     "steady", "measured", "paced", "neutral", "firm", "casual-toned"),
+                    "question"),
+    **dict.fromkeys(("rapid", "abrupt", "sudden", "energetic", "direct", "corrective",
+                     "lively"), "pause"),
+    **dict.fromkeys(("quiet", "reserved", "muted", "brief", "pausing", "ambiguous"), "more"),
+    **dict.fromkeys(("investigative", "exploratory", "analytical", "planning", "evaluative"),
+                    "reflect"),
+}
+# The short line in front of the summary, by who ended the session: a head push, the
+# robot (walk-away, presence, a stalled turn, a frame that never answered), or the learner
+# inside the session page itself.
+ENDING_ACK = {
+    "en": {
+        "gesture": "Okay, let's stop there.",
+        "robot": "Looks like we're done for now.",
+        "learner": "Great, thank you.",
+    },
+    "ca": {
+        "gesture": "D'acord, ho deixem aquí.",
+        "robot": "Sembla que per ara ja hem acabat.",
+        "learner": "Molt bé, gràcies.",
+    },
+}
+# Ending a session that never got going: rendered with the rest so whichever ending uses
+# it answers from the cache.
+ENDING_CANCEL = {
+    "en": "No problem, we'll stop here.",
+    "ca": "Cap problema, ho deixem aquí.",
+}
+_ROBOT_END_REASONS = frozenset({"walkaway_ends", "presence_ends", "watchdog_force_ends",
+                                "session_never_started", "end_local_fallback"})
+
+
+@dataclass(frozen=True)
+class SummaryText:
+    """The two texts of one ending: what is spoken, and what is stored.
+
+    ``spoken`` is a tuple of sentences, each one a member of :func:`summary_lines`, so the
+    whole line is a join of pre-rendered WAVs. ``stored`` is the email/FIWARE summary,
+    exactly as it has always been worded.
+    """
+
+    spoken: tuple[str, ...]
+    stored: str
+
+    @property
+    def spoken_text(self) -> str:
+        return " ".join(self.spoken)
+
+
+def _spoken_lang(lang: Optional[str]) -> str:
+    return lang if lang in _SPOKEN_OPENER else "en"
+
+
+def _stored_summary(lang: str, avg: Optional[float], dominant: str) -> str:
+    """The email/FIWARE summary. Worded exactly as SessionTracker.finish() always wrote it."""
+
+    lang = lang if lang in _SUMMARY_TEXT else "en"
+    tips = _TIPS[lang]
+    if avg is None:
+        tip = tips["unmeasured"]
+    elif avg >= 0.6:
+        tip = tips["high"]
+    else:
+        tip = tips["low"]
+    if avg is None:
+        return _SUMMARY_NO_SIGNAL[lang].format(tip=tip)
+    return _SUMMARY_TEXT[lang].format(avg=round(avg * 100), style=dominant, tip=tip)
+
+
+def summary_sentences(lang: Optional[str], style: Optional[str],
+                      avg: Optional[float] = None) -> SummaryText:
+    """The ending's spoken sentences and its stored text.
+
+    ``style`` is the session's most frequent communication style, None when nothing was
+    measured; an unknown key, or one only the camera can see, gets the generic phrase, so
+    no style ever needs a fresh synthesis. ``avg`` only feeds the stored text: the spoken
+    one never depends on a camera figure.
+    """
+
+    code = _spoken_lang(lang)
+    key = style if isinstance(style, str) else ""
+    phrase = _SPOKEN_STYLE[code].get(key) or _SPOKEN_STYLE_GENERIC[code]
+    tip = _SPOKEN_TIPS[code][_STYLE_TIP.get(key, "habit")]
+    return SummaryText(spoken=(_SPOKEN_OPENER[code], phrase, tip),
+                       stored=_stored_summary(lang or "en", avg, key or "neutral"))
+
+
+def summary_lines(lang: Optional[str]) -> list[str]:
+    """Every sentence :func:`summary_sentences` can speak in ``lang`` (to pre-render)."""
+
+    code = _spoken_lang(lang)
+    lines = [_SPOKEN_OPENER[code], _SPOKEN_STYLE_GENERIC[code]]
+    lines += list(_SPOKEN_STYLE[code].values())
+    lines += list(_SPOKEN_TIPS[code].values())
+    return list(dict.fromkeys(lines))
+
+
+def ending_kind(reason: str, *, gesture: bool = False) -> str:
+    """``gesture`` | ``robot`` | ``learner``: who ended the session, for its spoken ack."""
+
+    if gesture or reason == "gesture_end":
+        return "gesture"
+    if reason in _ROBOT_END_REASONS:
+        return "robot"
+    return "learner"
+
+
+def ending_ack(lang: Optional[str], kind: str) -> str:
+    acks = ENDING_ACK[_spoken_lang(lang)]
+    return acks.get(kind) or acks["learner"]
+
+
+def ending_lines(lang: Optional[str]) -> list[str]:
+    """What the ending can say in ``lang``: the acks, the cancel line and the summary."""
+
+    code = _spoken_lang(lang)
+    return list(dict.fromkeys([*ENDING_ACK[code].values(), ENDING_CANCEL[code],
+                               *summary_lines(code)]))
+
+
 class SessionTracker:
     """Accumulates per-cycle signals for the end-of-session spoken summary + email."""
 
@@ -1055,32 +1288,36 @@ class SessionTracker:
         ``session_finished``'s COALESCE and every dashboard aggregate as "no
         evidence", which is what it is.
         """
+        out = self.preview(spoken=False)
+        self.info = None
+        return out
+
+    def preview(self, *, spoken: bool = True) -> dict:
+        """What :meth:`finish` would return now, without closing the session.
+
+        With ``spoken`` it also carries ``spoken_summary``, the line the robot may say
+        (pre-rendered sentences only, see :func:`summary_sentences`); ``summary`` is the
+        stored text either way. :meth:`finish` leaves it out, so its dict is the one it
+        has always been.
+        """
         avg = sum(self._eng) / len(self._eng) if self._eng else None
-        dominant = self._styles.most_common(1)[0][0] if self._styles else "neutral"
+        measured = self._styles.most_common(1)[0][0] if self._styles else None
+        # Exactly the old expression (not ``measured or "neutral"``): the stored dict and
+        # text must not move by a character, whatever key the counter holds.
+        dominant = measured if self._styles else "neutral"
         lang = (self.info.lang if self.info else "en") or "en"
         lang = lang if lang in _SUMMARY_TEXT else "en"
-        tips = _TIPS[lang]
-        if avg is None:
-            tip = tips["unmeasured"]
-        elif avg >= 0.6:
-            tip = tips["high"]
-        else:
-            tip = tips["low"]
-        if avg is None:
-            summary = _SUMMARY_NO_SIGNAL[lang].format(tip=tip)
-        else:
-            summary = _SUMMARY_TEXT[lang].format(
-                avg=round(avg * 100), style=dominant, tip=tip)
         out = {
             "session": self.info,
             "avg_engagement": avg,
             "dominant_style": dominant,
             "cycles": self.cycles,
             "utterances": self.utterances,
-            "summary": summary,
+            "summary": _stored_summary(lang, avg, dominant),
             "lang": lang,
         }
-        self.info = None
+        if spoken:
+            out["spoken_summary"] = summary_sentences(lang, measured, avg).spoken_text
         return out
 
 
@@ -1330,6 +1567,19 @@ class LiveDriver:
         # its stats). A completion that lands AFTER the local finalize is matched to it
         # and salvaged instead of thrown away -- see on_completed. Cleared on start.
         self._last_finalized: Optional[tuple[str, float, float, dict]] = None
+        # EMORI_EARLY_SUMMARY (off by default; read once, like every other knob here). With
+        # it on, the ending starts when the frame ACKNOWLEDGES the end (its
+        # pokamind_session_end_progress step 'received'), not when the results arrive:
+        # the farewell plays and the page speaks an ack and the summary while Pokamind
+        # finalizes. ``ending_at``/``end_acked_at`` are set under ``_lock`` by
+        # on_end_progress and cleared by the finalize; ``frame_seen_at`` is the last
+        # pokamind_* message the page relayed, the clock an unacknowledged end's grace
+        # runs on. None of them is ever set with the flag off.
+        self.early_summary = early_summary_enabled()
+        self.ending_at: Optional[float] = None
+        self.end_acked_at: Optional[float] = None
+        self.frame_seen_at: Optional[float] = None
+        self._farewell_done = False
         try:
             self._late_completion_s = max(0.0, float(
                 os.environ.get("EMORI_LATE_COMPLETION_S", "") or 300.0))
@@ -1739,6 +1989,10 @@ class LiveDriver:
             self.frame_alive_at = None
             self._gesture_end_wanted = False
             self._turn_armed_seen = False
+            self.ending_at = None
+            self.end_acked_at = None
+            self.frame_seen_at = None
+            self._farewell_done = False
             # The previous learner's analysis can no longer be salvaged once a new
             # session owns the page.
             self._last_finalized = None
@@ -1941,7 +2195,13 @@ class LiveDriver:
         # the EMORI_CUE_MOTION kill-switch off this is the talking gesture it has
         # always been, down to the beat count and the reason string.
         plan_events = self.plan_events
-        if self._cue_config.motion:
+        if self.ending_at is not None:
+            # EMORI_EARLY_SUMMARY only (nothing else sets ending_at): the frame acknowledged
+            # the end and the farewell owns the head. A sentence its player is still
+            # finishing gets no motion of its own, as a deduped one gets none.
+            motion_trace.emit("sentence", at=t_event, plan=0, seq=seq, chars=len(text),
+                              authored=authored, after_end=True)
+        elif self._cue_config.motion:
             plan_id = motion_trace.begin_plan(wanted=plan_events is not None)
             try:
                 result = self.cue.on_sentence(
@@ -2150,6 +2410,67 @@ class LiveDriver:
         self.push_deferred_flags()
         return response
 
+    def note_frame_message(self) -> None:
+        """The page relayed a pokamind_* message: the frame is alive right now.
+
+        EMORI_EARLY_SUMMARY only. A frame that has not acknowledged an end is given
+        ``EMORI_END_GRACE_S`` from its LAST sign of life, not from the request, so a
+        slow-but-alive frame is not written off while a dead one is not waited on.
+        """
+
+        if self.early_summary and self.tracker.active:
+            self.frame_seen_at = time.monotonic()
+
+    def on_end_progress(self, stamped: dict) -> dict:
+        """The frame reported its end chain (``pokamind_session_end_progress``).
+
+        EMORI_EARLY_SUMMARY only (server.cycle routes it here only then). On ``received``
+        the frame has stopped the roleplay and is finalizing, which takes Pokamind about
+        15 s: the robot ends NOW instead of after it -- the farewell, then an ack and the
+        summary for the page to speak, from sentences pre-rendered at boot. Once per
+        session; a repeat, any other step, or no live session answers ``ending: False``.
+        The completion that follows finalizes as before and the page does not speak again.
+
+        The speaker is released for that line by ``end_acked_at`` (server
+        ``_tts_speaker_free``), never by changing what "a live session" means: the add-ons
+        read that, and the session IS still live until the finalize.
+        """
+
+        step = stamped.get("step")
+        if not self.early_summary or step != "received":
+            return {"ok": True, "ending": False}
+        with self._lock:
+            if not self.tracker.active or self.ending_at is not None:
+                return {"ok": True, "ending": False}
+            now = time.monotonic()
+            self.ending_at = now
+            self.end_acked_at = now
+            # The finalize's own fail-safe now covers an end the frame started itself
+            # (its countdown, its keyboard E): no other trigger stacks up behind it, and a
+            # chain that never completes is still finalized locally.
+            if self.end_requested_at is None:
+                self.end_requested_at = now
+            kind = ending_kind(self._auto_end_reason or "", gesture=self._gesture_end_wanted)
+            preview = self.tracker.preview()
+            lang = preview["lang"]
+            self._farewell_done = True
+            # The farewell owns the head from here. The frame does not stop its player when
+            # it posts 'received', so the tts_ended of a sentence still playing must not
+            # settle over the bow (on_tts_ended supersedes), nor a later sentence plan one
+            # (on_utterance, gated on ending_at).
+            self._cue_open = False
+            self.counters["end_received"] += 1
+        # What the sentence was still going to do stops, and the goodbye is next. Outside
+        # the lock, as every motion submit in this file.
+        self.cue.preempt("session ending")
+        self.submit_legacy_motion(self._ceremony_motion(
+            FAREWELL_MOVE, R.farewell_gesture(reason="farewell (end received)"),
+            reason="farewell (end received)"))
+        self.touch()
+        log.warning("end received: ending now kind=%s", kind)
+        return {"ok": True, "ending": True, "ack": ending_ack(lang, kind),
+                "summary": preview["spoken_summary"], "lang": lang}
+
     # --- turn-taking events (emori-gated; see hostapp/watchdog.py) -----------
     # Each bumps a Counter under driver._lock (Counter increment is not atomic
     # across threads) and feeds the watchdog OUTSIDE driver._lock (the watchdog
@@ -2255,11 +2576,28 @@ class LiveDriver:
         Empty on both -> NULL on the row -> the learner drove the ending.
         """
 
+        # EMORI_EARLY_SUMMARY: the spoken line is read before the tracker closes; the
+        # finish() dict itself is the one it has always been.
+        spoken_summary = (self.tracker.preview()["spoken_summary"] if self.early_summary
+                          else None)
         stats = self.tracker.finish()
         motion_trace.set_session(None)
         # Before the reset below: the pending auto-end IS this session's ending, and
         # clearing it first is how the row would lose the only record of who ended it.
         reason = self._auto_end_reason or str(end_reason or "")
+        # EMORI_EARLY_SUMMARY: whether the page has already spoken this ending (the frame
+        # acknowledged it), and the ack a page that has not should lead with. Read before
+        # the resets below; the farewell already played if the ending was spoken.
+        farewell_done = self.early_summary and self._farewell_done
+        if self.early_summary:
+            stats["spoken_summary"] = spoken_summary or ""
+            stats["ending_spoken"] = self.ending_at is not None
+            stats["ending_ack"] = ending_ack(
+                stats.get("lang"), ending_kind(reason, gesture=self._gesture_end_wanted))
+            self.ending_at = None
+            self.end_acked_at = None
+            self.frame_seen_at = None
+            self._farewell_done = False
         self._gesture_end_wanted = False
         self._turn_armed_seen = False
         # This session is over however it got here; a pending auto-end must not
@@ -2274,9 +2612,10 @@ class LiveDriver:
         self.cue.on_session_end()
         self._cue_open = False
         self._cue_learner = LearnerSnapshot()
-        self.submit_legacy_motion(self._ceremony_motion(
-            FAREWELL_MOVE, R.farewell_gesture(reason="farewell (session end)"),
-            reason="farewell (session end)"))
+        if not farewell_done:
+            self.submit_legacy_motion(self._ceremony_motion(
+                FAREWELL_MOVE, R.farewell_gesture(reason="farewell (session end)"),
+                reason="farewell (session end)"))
         # The session is over: tracker.active is already False, so this is the edge that
         # switches the face detector off. Without it an ended session would leave the
         # robot tracking whoever walks past an idle kiosk -- fail-closed is the whole
@@ -2733,6 +3072,25 @@ class WatchdogTicker:
             and now - getattr(self.driver, "last_presence", now) >= self.absence_s
         )
 
+    def _end_overdue(self, now: float, requested_at: float) -> bool:
+        """EMORI_EARLY_SUMMARY's grace: keyed on whether the frame ACKNOWLEDGED the end.
+
+        A frame that said 'received' is finalizing, and keeps today's long grace. One that
+        has not is given ``end_grace_s`` from its last relayed message (or the request,
+        whichever is later): a dead frame is finalized locally about 12 s after it went
+        quiet, with the summary spoken on the way home, instead of after 150 s of silence.
+        Never later than the grace without the flag, so a chatty frame that ignores the
+        end still ends where it always did.
+        """
+
+        exchanged = self.driver.tracker.exchanged
+        longest = self.end_grace_talked_s if exchanged else self.end_grace_s
+        if getattr(self.driver, "end_acked_at", None) is not None:
+            return now - requested_at >= self.end_grace_talked_s
+        seen = getattr(self.driver, "frame_seen_at", None)
+        since = requested_at if seen is None else max(requested_at, seen)
+        return now - since >= self.end_grace_s or now - requested_at >= longest
+
     def _request_pokamind_end(self, counter: str) -> None:
         """Ask Pokamind to complete the session (so its analysis is captured), once.
 
@@ -2763,6 +3121,12 @@ class WatchdogTicker:
         self.driver.arm_end_grace()
         if self.driver.tracker.cycles > 0:
             self.driver.touch()
+        if getattr(self.driver, "early_summary", False):
+            # EMORI_EARLY_SUMMARY: the robot decided the session is over, so it shows it at
+            # once -- a slow, small nod -- instead of standing still until the frame
+            # answers. The spoken ack follows when the frame acknowledges the end.
+            self.driver.submit_legacy_motion(
+                R.nod(depth_deg=8.0, duration=0.7, reason="winding down (robot-side end)"))
         # Robot-side endings are the operationally interesting ones (a learner who
         # walked away vs a turn that stalled): the counters are process-local and
         # reset on restart, the event row is what the dashboard can trend.
@@ -2783,12 +3147,23 @@ class WatchdogTicker:
             # finalize locally so the kiosk never wedges. results=None here (no analysis),
             # but only reached when Pokamind is unreachable.
             end_requested_at = self.driver.end_requested_at
-            grace = (self.end_grace_talked_s if self.driver.tracker.exchanged
-                     else self.end_grace_s)
-            if (end_requested_at is not None
-                    and now - end_requested_at >= grace):
+            if getattr(self.driver, "early_summary", False):
+                overdue = (end_requested_at is not None
+                           and self._end_overdue(now, end_requested_at))
+            else:
+                grace = (self.end_grace_talked_s if self.driver.tracker.exchanged
+                         else self.end_grace_s)
+                overdue = (end_requested_at is not None
+                           and now - end_requested_at >= grace)
+            if overdue:
                 with self.driver._lock:
-                    if self.driver.tracker.active:
+                    # EMORI_EARLY_SUMMARY: decided again under the lock, because an
+                    # acknowledgement that landed since the check above (on_end_progress
+                    # takes this lock) moves the end onto the long grace, and the page is
+                    # already saying goodbye to a frame that is finalizing.
+                    still = (not getattr(self.driver, "early_summary", False)
+                             or self._end_overdue(now, end_requested_at))
+                    if self.driver.tracker.active and still:
                         self.driver.counters["end_local_fallback"] += 1
                         # The pending walk-away/absence reason wins inside
                         # _finalize_locked; this names the ending only when the
@@ -2797,6 +3172,9 @@ class WatchdogTicker:
                             results=None,
                             end_reason=("gesture_end" if self.driver._gesture_end_wanted
                                         else "end_local_fallback"))
+                if not still:
+                    # Not overdue after all: the end stays pending on its new grace.
+                    continue
                 # Outside the driver lock, as the finalize's own comment requires.
                 self.driver.push_deferred_flags()
                 self.driver.end_requested_at = None

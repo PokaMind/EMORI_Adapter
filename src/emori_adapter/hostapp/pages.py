@@ -1340,3 +1340,143 @@ if(demo){
 // message from a cross-origin frame is allowed to interrupt (hushCover above).
 if(START_LINE) say(START_LINE,()=>coverHold(false),coverAudible);
 </script></body></html>"""
+
+
+# EMORI_EARLY_SUMMARY=1 serves this variant of SESSION_HTML instead (server.py picks one per
+# request; off, the page is SESSION_HTML exactly). It is DERIVED from SESSION_HTML by the
+# edits below, each of which must match exactly once, so the two pages can never drift
+# apart anywhere else: a change to SESSION_HTML that breaks an edit fails at import.
+#
+# What changes:
+# * say() fails fast: a rejected play() reaches the fallback instead of a detached throw,
+#   the fallback ends at once when the browser has no voice (this kiosk Chromium has none,
+#   and waiting len*70 ms there was 12 s of silence) and on an utterance error, and a
+#   line can ask for pre-rendered audio only, with a cached line to say on a miss;
+# * the ending is spoken when the frame ACKNOWLEDGES the end: the /api/cycle answer to
+#   its end-progress 'received' carries an ack and the summary, said once, while Pokamind
+#   finalizes; the completion and `home` then only wait for it and navigate 600 ms after
+#   its last word (the 30 s cap stays);
+# * `home` carries the summary of a session the robot finalized on its own;
+# * the Pokamind frame is unloaded once the session is over: at once after a failed
+#   completion, about 5 s after a successful one (it still sends the webhook and the
+#   results email), or as soon as it reports a 'done' step if it ever does.
+_EARLY_SUMMARY_EDITS: tuple[tuple[str, str], ...] = (
+    ("function say(text,cb,onstart){",
+     "function say(text,cb,onstart,opt){"),
+    ("""    ?{signal:AbortSignal.timeout(8000)}:undefined;
+  fetch('/api/tts?lang='+LANG+'&text='+encodeURIComponent(text),opts)
+    .then(r=>{ if(!r.ok) throw 0; return r.blob(); })""",
+     """    ?{signal:AbortSignal.timeout(8000)}:undefined;
+  // One fallback for a fetch that failed AND a WAV that would not play, and it ends at once
+  // with no browser voice to speak in. getVoices() can be empty before 'voiceschanged' on
+  // an engine that has voices: that costs one fallback line there, never a silent wait.
+  const fallback=()=>{ if(fin.done||gen!==__sayGen) return;
+    try{ if(!speechSynthesis.getVoices().length){ fin(); return; }
+      speechSynthesis.cancel();
+      const u=new SpeechSynthesisUtterance(text); u.lang=LANG_BCP; u.onend=fin; u.onerror=fin;
+      u.onstart=began;
+      speechSynthesis.speak(u); arm(Math.max(3000,text.length*70)); }
+    catch(e){ fin(); } };
+  // `opt` (optional): {lang, cached, miss}. `cached` asks for pre-rendered audio only; its
+  // 404 means "not cached", and `miss` (a line that is) is spoken in its place.
+  fetch('/api/tts?lang='+((opt&&opt.lang)||LANG)+'&text='+encodeURIComponent(text)
+      +(opt&&opt.cached?'&cache_only=1':''),opts)
+    .then(r=>{ if(!r.ok) throw r.status; return r.blob(); })"""),
+    ("      a.play().catch(()=>{ throw 0; }); arm(sayMaxMs(text)); })",
+     "      a.play().catch(fallback); arm(sayMaxMs(text)); })"),
+    ("""    .catch(()=>{ if(fin.done||gen!==__sayGen) return;   // ...browser TTS is speech too
+      try{ speechSynthesis.cancel();
+      const u=new SpeechSynthesisUtterance(text); u.lang=LANG_BCP; u.onend=fin;
+      u.onstart=began;
+      speechSynthesis.speak(u); arm(Math.max(3000,text.length*70)); }
+      catch(e){ fin(); } });""",
+     """    .catch(st=>{ if(fin.done||gen!==__sayGen) return;
+      if(st===404&&opt&&opt.miss){   // not pre-rendered: the cached line, in its place
+        try{ clearTimeout(timer); }catch(e){} fin.done=true; __sayOpen--;
+        say(opt.miss,cb,onstart); return; }
+      fallback(); });"""),
+    ("  if(over||coverSettled||!START_LINE) return;",
+     "  if(over||endingSpoken||coverSettled||!START_LINE) return;"),
+    ("""let over=false;
+""",
+     """let over=false;
+// EMORI_EARLY_SUMMARY: the ending, spoken ONCE, from pre-rendered sentences (cache_only, in
+// the summary's own language; a miss says the cached completion line instead).
+let endingSpoken=false, speechDone=true, leaving=null;
+function sayEnding(text,lang){ endingSpoken=true; speechDone=false;
+  stopSpeech(); coverHold(false);
+  say(text,()=>{ speechDone=true; maybeLeave(); },null,
+    {lang:lang||LANG,cached:true,miss:S.session_over}); }
+// The frame acknowledged the end: speak now, while Pokamind finalizes.
+function onEnding(d){ if(over||endingSpoken) return;
+  sayEnding([d.ack,d.summary].filter(Boolean).join(' '),d.lang); }
+// Leave once the session is over (completion or `home`) AND the ending has been said AND
+// the frame is retired, 600 ms after the last of them. The 30 s cap still bounds a line
+// that never calls back.
+function maybeLeave(){ if(leaving&&speechDone&&retired){ const go=leaving; leaving=null;
+  setTimeout(go,600); } }
+function leaveWhenQuiet(go){ leaving=go; setTimeout(go,30000); maybeLeave(); }
+// The Pokamind frame, once the session is over: unloaded, so it cannot re-mount and start
+// the next scenario's intro over the goodbye, nor hold the CPU the robot's voice needs.
+let frameDone=false, retired=false;
+function retireFrame(){ if(retired) return; retired=true;
+  try{ if(emoriFrame){ emoriFrame.src='about:blank'; emoriFrame.style.visibility='hidden'; } }
+  catch(e){} maybeLeave(); }
+// A failed completion has nothing left to send. A successful one still sends the partner
+// webhook and the results email AFTER posting it, so it keeps a few seconds -- or less,
+// if it ever reports a 'done' step -- and the page does not navigate (which would unload
+// it just the same) before then.
+function retireAfter(p){ let failed=false; try{ failed=!!p&&p.status==='failed'; }catch(e){}
+  if(failed||frameDone) retireFrame(); else setTimeout(retireFrame,5000); }
+function isEndDone(m){ try{ return !!m&&m.type==='pokamind_session_end_progress'&&m.step==='done'; }
+  catch(e){ return false; } }
+function frameFinished(){ frameDone=true; if(over) retireFrame(); }
+"""),
+    ("function finish(d){ if(over) return; over=true;",
+     "function finish(d,p){ if(over) return; over=true;"),
+    ("""  if(d&&d.summary){ say(d.summary, ()=>setTimeout(next,800)); setTimeout(next,30000); }
+  else setTimeout(next,2500); }""",
+     """  retireAfter(p);
+  if(!endingSpoken){ const line=(d&&(d.spoken_summary||d.summary))||'';
+    if(!line){ setTimeout(next,2500); return; }
+    sayEnding(line,d.lang); }
+  leaveWhenQuiet(next); }"""),
+    ("function goHome(why,line){ if(over) return; over=true; status.textContent=why;",
+     "function goHome(why,line,h){ if(over) return; over=true; status.textContent=why;\n"
+     "  retireFrame();"),
+    ("""  stopSpeech();
+  const spoken=line||S.session_over;
+  let gone=false; const go=()=>{ if(gone) return; gone=true; stopSpeech(); location.href='/'; };
+  say(spoken, ()=>setTimeout(go,300)); setTimeout(go, sayMaxMs(spoken)+1500); }""",
+     """  let gone=false; const go=()=>{ if(gone) return; gone=true; stopSpeech(); location.href='/'; };
+  // An ending this page already spoke is waited out, never said again. A session the robot
+  // finalized on its own (a frame that never answered) brings its summary along, and so
+  // does one whose 'received' answer never reached this page (`h.spoken` is the server's
+  // side only): it is said now rather than not at all.
+  if(endingSpoken){ leaveWhenQuiet(go); return; }
+  if(!line&&h&&h.summary){ sayEnding([h.ack,h.summary].filter(Boolean).join(' '),h.lang);
+    leaveWhenQuiet(go); return; }
+  stopSpeech();
+  const spoken=line||S.session_over;
+  say(spoken, ()=>setTimeout(go,300)); setTimeout(go, sayMaxMs(spoken)+1500); }"""),
+    ("    if(d&&d.completed){ finish(d); return; }",
+     "    if(d&&d.completed){ finish(d,payload); return; }\n"
+     "    if(d&&d.ending){ onEnding(d); return; }"),
+    ("relay(d);\n      if(d.type==='pokamind_tts_ended' && !autoBegun){",
+     "relay(d);\n      if(isEndDone(d)) frameFinished();\n"
+     "      if(d.type==='pokamind_tts_ended' && !autoBegun){"),
+    ("      else if(d.cmd==='home'){ goHome('session ended -> kiosk'); }",
+     "      else if(d.cmd==='home'){ goHome('session ended -> kiosk',null,d); }"),
+)
+
+
+def _early_summary_page(page: str) -> str:
+    for old, new in _EARLY_SUMMARY_EDITS:
+        if page.count(old) != 1:
+            raise RuntimeError("EMORI_EARLY_SUMMARY: a session page edit no longer applies "
+                               "exactly once: %r" % old[:60])
+        page = page.replace(old, new)
+    return page
+
+
+SESSION_HTML_EARLY_SUMMARY = _early_summary_page(SESSION_HTML)
