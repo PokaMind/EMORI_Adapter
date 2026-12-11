@@ -1171,10 +1171,12 @@ Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
 near-end speech flag and beam speech energy (after its echo canceller, from all four
 microphones) are read about 18 times a second while the robot's voice plays. DUCK_READS reads
-in a row that hear speech from within SECTOR_DEG of straight ahead, with a face seen in the last
-FACE_S seconds, turn the voice down to DUCK_VOLUME (wpctl, on the voice-delay loopback's
-playback stream DUCK_NODE). Speech that goes on STOP_SPAN_S from its start, with no gap over
-GAP_S, queues the verb `barge`: the /session shell relays it to the Pokamind frame, which stops
+in a row that hear speech from within SECTOR_DEG of straight ahead turn the voice down to
+DUCK_VOLUME (wpctl, on the voice-delay loopback's playback stream DUCK_NODE). FACE_S > 0 also
+needs a face seen in the last FACE_S seconds; it is off by default because the robot's gaze
+tracker is mostly idle while it speaks, so a face window blocked real interruptions on robot 1.
+Speech that goes on STOP_SPAN_S from its start, with no gap over GAP_S, queues the verb
+`barge`: the /session shell relays it to the Pokamind frame, which stops
 the reply and opens the learner's turn. Even `on` only dips or stops while the session page's
 caps report says `barge: 1` (Pokamind kiosk tuning barge_v1); any other page leaves it
 observing. A shorter burst ("mm-hmm") only dips the voice for a moment. The voice comes back
@@ -1185,7 +1187,8 @@ speech (judged once 10 s have been read; measured on robot 1: 2-3%), barge-in st
 the rest of that session. off (default), observe (decide and log "would duck /
 would stop", touch nothing) or on. Needs the voice link. A duck a crashed run left behind is
 undone at the next start in every mode. `/api/status` reports it under `barge_in`. Takes a
-restart. Defaults: 2 reads, 0.6 s, 0.33 s, 0.6, 1e5, 60 deg, 8 s, 3 s, emori_voice.output.
+restart. Defaults: 2 reads, 0.6 s, 0.33 s, 0.6, 1e5, 60 deg, 0 (no face needed), 3 s,
+emori_voice.output.
 ```
 
 Shipped in `.env.example` as `#EMORI_BARGE_IN=off` (the tuning values commented out with their defaults).

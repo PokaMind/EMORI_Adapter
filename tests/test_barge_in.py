@@ -188,11 +188,19 @@ def test_the_voice_ending_while_ducked_releases():
     assert d.feed(1.0, None, False) == RELEASE
 
 
-def test_a_stale_face_blocks_and_no_face_signal_does_not():
+def test_no_face_is_needed_by_default():
+    # The gaze tracker is mostly idle while the robot speaks: a learner in front read
+    # 6-7 s stale within a minute on robot 1, so a face window blocked real interruptions.
     d = BargeDetector(BargeConfig())
     actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=30.0)
+    assert STOP in actions
+
+
+def test_a_face_window_when_set_blocks_a_stale_face_and_not_a_missing_signal():
+    d = BargeDetector(BargeConfig(face_window_s=8.0))
+    actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=30.0)
     assert actions == [None] * 14
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=8.0))
     actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=None)
     assert STOP in actions
 

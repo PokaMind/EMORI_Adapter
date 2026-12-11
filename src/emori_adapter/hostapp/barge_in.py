@@ -20,7 +20,7 @@ backchannels such as "mm-hmm" per run, a voice in front of the robot):
 So the decision here is a duck-then-stop state machine over those readings:
 
 * LISTEN: the robot speaks. Two "near speech" reads in a row (flag on, or beam 0/1
-  energy over the threshold), from in front of the robot, with a face seen lately -> DUCK.
+  energy over the threshold), from in front of the robot -> DUCK.
 * DUCKED: the robot's voice is turned down at once (the chip then hears the person even
   better). Speech still going ``stop_span_s`` after it began -> STOP: the page is told to
   stop the reply and listen. A gap longer than ``gap_s`` first -> RELEASE: a backchannel,
@@ -129,7 +129,12 @@ class BargeConfig:
     gap_s: float = 0.33                 # a silence longer than this ends the speech run
     energy_threshold: float = 1.0e5     # beam 0/1 speech energy that counts as speech
     sector_deg: float = 60.0            # accept speech within this many degrees of front
-    face_window_s: float = 8.0          # a face seen this recently (0: no face needed)
+    # A face seen this recently, 0 = not required (the default). The face signal is the
+    # robot node's gaze tracker, which is mostly idle while the robot speaks and gestures:
+    # on robot 1 a learner in front read 6-7 s stale within a minute, and an 8 s window
+    # blocked every interruption after the first. Barge-in already listens only in a live
+    # roleplay and only to voices from the front.
+    face_window_s: float = 0.0
     duck_volume: float = 0.6            # wpctl (cubic) volume while ducked: about -13 dB
     tick_s: float = 0.055               # read pace, as measured (about 18 reads/s)
     speaking_hold_s: float = 0.5        # a pause between sentences is still the same reply
