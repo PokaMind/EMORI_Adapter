@@ -29,9 +29,12 @@ So the decision here is a duck-then-stop state machine over those readings:
 
 ``EMORI_BARGE_IN``: ``off`` (default: nothing here runs and nothing is read),
 ``observe`` (reads the chip and logs what it would do, never ducks or stops), ``on``.
-The page acts on the stop only when the robot's Pokamind kiosk tuning includes
-``barge_v1``; any other page ignores the verb, and the voice comes back up when the
-reply ends or after ``stop_grace_s``, whichever is first.
+Even ``on`` only acts while the session page has said it can stop a reply: its ``caps``
+report carries ``barge: 1`` only with the robot's Pokamind kiosk tuning ``barge_v1``.
+Any other page (no tuning, an older build) leaves the watcher observing, so the voice
+never dips for a stop nobody will make. A ``barge`` the page skips (the scenario intro,
+the spoken re-prompt, an ending) brings the voice straight back up; one it never answers
+does when the reply ends or after ``stop_grace_s``, whichever is first.
 
 Everything here fails safe: no chip, no PipeWire node, a USB error -> no barge-in, the
 robot simply talks as it always has, and the voice volume is always restored. A duck
@@ -484,6 +487,8 @@ class BargeCounters:
     stops: int = 0
     disabled_sessions: int = 0
     sessions: int = 0
+    cut_by_page: int = 0
+    skipped_by_page: int = 0
     reads: int = 0
     failed_reads: int = 0
     last: dict = field(default_factory=dict)
@@ -516,6 +521,8 @@ class BargeWatcher:
         self.detector = BargeDetector(self.config)
         self.counters = BargeCounters()
         self._live = False
+        # The page's latest ``caps`` said it stops a reply on ``barge`` (barge_v1).
+        self._page_can_stop = False
         self._voice_seen_at: Optional[float] = None
         self._stopped_at: Optional[float] = None
         self._stop = threading.Event()
@@ -611,9 +618,11 @@ class BargeWatcher:
             self.counters.releases += 1
         elif action == STOP:
             self.counters.stops += 1
-        log.warning("[BARGE] %s%s (direction %s deg, face %s s ago)",
-                    "would " if self.mode == OBSERVE else "", action, angle, face)
-        if self.mode != ON:
+        acting = self.mode == ON and self._page_can_stop
+        log.warning("[BARGE] %s%s (direction %s deg, face %s s ago)%s",
+                    "" if acting else "would ", action, angle, face,
+                    " (the page cannot stop a reply)" if self.mode == ON and not acting else "")
+        if not acting:
             return
         if action == DUCK:
             self.ducker.duck(self.config.duck_volume)
@@ -628,6 +637,26 @@ class BargeWatcher:
                 self._stopped_at = None
                 self._restore()
 
+    def on_page_stage(self, stage: str, body: dict) -> None:
+        """The session page's barge-in reports (relayed debug stages, any thread).
+
+        ``caps``: what this page can do, once per page; ``barge: 1`` only with barge_v1.
+        ``barge-skipped``: it did not stop the reply (intro, re-prompt, ending, nothing
+        playing), so the voice comes straight back up. ``barge-cut``: it stopped it.
+        """
+
+        if stage == "caps":
+            can = body.get("barge") == 1
+            if can != self._page_can_stop:
+                log.warning("[BARGE] the session page %s stop a reply", "can" if can else "cannot")
+            self._page_can_stop = can
+        elif stage == "barge-skipped":
+            self.counters.skipped_by_page += 1
+            self._stopped_at = None
+            self._restore()
+        elif stage == "barge-cut":
+            self.counters.cut_by_page += 1
+
     def _face_age(self) -> Optional[float]:
         try:
             age = self.face_age()
@@ -641,9 +670,11 @@ class BargeWatcher:
 
     def status(self) -> dict:
         c = self.counters
-        return {"mode": self.mode, "live": self._live, "disabled": self.detector.disabled,
+        return {"mode": self.mode, "live": self._live, "page_can_stop": self._page_can_stop,
+                "disabled": self.detector.disabled,
                 "state": self.detector.state,
                 "ducked": self.ducker.ducked if self.mode == ON else False,
                 "ducks": c.ducks, "releases": c.releases, "stops": c.stops,
                 "sessions": c.sessions, "disabled_sessions": c.disabled_sessions,
+                "cut_by_page": c.cut_by_page, "skipped_by_page": c.skipped_by_page,
                 "reads": c.reads, "failed_reads": c.failed_reads, "last": c.last}

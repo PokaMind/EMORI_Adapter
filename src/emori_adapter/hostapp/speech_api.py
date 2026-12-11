@@ -592,8 +592,13 @@ def start_warmup(tts, stt, *, session_active=None) -> Optional[threading.Thread]
 
 
 def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
-          on_reprompt_stage=None, warm_busy=None, cache_only_reads=False) -> None:
+          on_reprompt_stage=None, warm_busy=None, cache_only_reads=False,
+          on_barge_stage=None) -> None:
     """Attach /api/tts, /api/stt, /api/stt/health to the app.
+
+    ``on_barge_stage``: optional ``(stage, body)`` callable for the session page's
+    barge-in reports (``caps``, ``barge-cut``, ``barge-skipped``; hostapp/barge_in.py):
+    what the page says it can do, and what it did with a ``barge``.
 
     ``session_active``: optional zero-arg callable; while it returns True, /api/tts
     answers 409 (the roleplay session owns the speaker - see the interlock below).
@@ -724,6 +729,12 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
                 and stage in ("reprompt-start", "reprompt-skipped", "reprompt-failed")):
             try:
                 on_reprompt_stage(stage)
+            except Exception:  # noqa: BLE001 - telemetry must never 500 the kiosk
+                pass
+        if (callable(on_barge_stage) and body.get("type") == "pokamind_emori_dbg"
+                and stage in ("caps", "barge-cut", "barge-skipped")):
+            try:
+                on_barge_stage(stage, body)
             except Exception:  # noqa: BLE001 - telemetry must never 500 the kiosk
                 pass
         return {"ok": True}

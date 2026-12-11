@@ -1175,9 +1175,11 @@ in a row that hear speech from within SECTOR_DEG of straight ahead, with a face 
 FACE_S seconds, turn the voice down to DUCK_VOLUME (wpctl, on the voice-delay loopback's
 playback stream DUCK_NODE). Speech that goes on STOP_SPAN_S from its start, with no gap over
 GAP_S, queues the verb `barge`: the /session shell relays it to the Pokamind frame, which stops
-the reply and opens the learner's turn when the robot's kiosk tuning includes barge_v1. A
-shorter burst ("mm-hmm") only dips the voice for a moment. The voice comes back up when it
-stops, or after STOP_GRACE_S if the frame did nothing. Never during the spoken goodbye and
+the reply and opens the learner's turn. Even `on` only dips or stops while the session page's
+caps report says `barge: 1` (Pokamind kiosk tuning barge_v1); any other page leaves it
+observing. A shorter burst ("mm-hmm") only dips the voice for a moment. The voice comes back
+up when it stops, at once when the page reports it skipped the barge (intro, re-prompt,
+ending), or after STOP_GRACE_S if the page said nothing. Never during the spoken goodbye and
 summary or an add-on mode. If over 30% of the chip reads taken while the robot speaks hear
 speech (judged once 10 s have been read; measured on robot 1: 2-3%), barge-in stays off for
 the rest of that session. off (default), observe (decide and log "would duck /

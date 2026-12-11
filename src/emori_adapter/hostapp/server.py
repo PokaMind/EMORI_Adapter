@@ -1865,12 +1865,14 @@ def _build_app(overrides: dict | None = None):
                          on_boot_progress=_session_boot_progress,
                          on_reprompt_stage=getattr(watchdog_ticker, "on_reprompt_stage", None),
                          warm_busy=lambda: bool(getattr(driver.tracker, "active", False)),
-                         cache_only_reads=True)
+                         cache_only_reads=True,
+                         on_barge_stage=getattr(barge, "on_page_stage", None))
     else:
         speech_api.mount(app, tts=tts, stt=stt,
                          session_active=_live_session_owns_the_speaker,
                          on_boot_progress=_session_boot_progress,
-                         on_reprompt_stage=getattr(watchdog_ticker, "on_reprompt_stage", None))
+                         on_reprompt_stage=getattr(watchdog_ticker, "on_reprompt_stage", None),
+                         on_barge_stage=getattr(barge, "on_page_stage", None))
 
     # The ros4hri skill facade's ONLY way to move the robot: it never POSTs the daemon,
     # so the single-writer rule holds and every trap RobotPlayer closes stays closed.

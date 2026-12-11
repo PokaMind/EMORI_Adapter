@@ -346,7 +346,7 @@ class _Ducker:
         self._ducked = False
 
 
-def _watcher(mode=ON, **kw):
+def _watcher(mode=ON, page_can_stop=True, **kw):
     state = SimpleNamespace(live=True, voice=True, stops=0, dropped=0)
 
     def send_stop():
@@ -359,6 +359,9 @@ def _watcher(mode=ON, **kw):
     w = BargeWatcher(mode, session_live=lambda: state.live, robot_speaking=lambda: state.voice,
                      send_stop=kw.pop("send_stop", send_stop), drop_stop=drop_stop,
                      face_age=lambda: 1.0, config=BargeConfig(), chip=chip, ducker=ducker, **kw)
+    if page_can_stop:
+        w.on_page_stage("caps", {"type": "pokamind_emori_dbg", "stage": "caps", "endAck": 1,
+                                 "reprompt": 1, "barge": 1})
     return w, state, chip, ducker
 
 
@@ -408,6 +411,48 @@ def test_observe_decides_and_touches_nothing():
     assert DUCK in actions and STOP in actions
     assert state.stops == 0
     assert ducker.events == []
+
+
+def test_on_does_nothing_until_the_page_says_it_can_stop_a_reply():
+    w, state, chip, ducker = _watcher(page_can_stop=False)
+    chip.reading = _near()
+    actions, t = _ticks(w, 0.0, 14)
+    assert DUCK in actions and STOP in actions     # decided and logged ...
+    assert state.stops == 0                          # ... but no stop
+    assert not any(e.startswith("duck") for e in ducker.events)   # and no dip
+    # A page without barge_v1 (or an older build) answers caps without `barge`.
+    w.on_page_stage("caps", {"stage": "caps", "endAck": 1, "reprompt": 1})
+    assert w.status()["page_can_stop"] is False
+    w.on_page_stage("caps", {"stage": "caps", "endAck": 1, "reprompt": 1, "barge": 1})
+    assert w.status()["page_can_stop"] is True
+
+
+def test_a_barge_the_page_skips_brings_the_voice_straight_back():
+    w, state, chip, ducker = _watcher()
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 14)
+    assert state.stops == 1 and ducker.ducked
+    w.on_page_stage("barge-skipped", {"stage": "barge-skipped", "why": "intro"})
+    assert not ducker.ducked
+    assert w.status()["skipped_by_page"] == 1
+    w.on_page_stage("barge-cut", {"stage": "barge-cut", "heard": 7})
+    assert w.status()["cut_by_page"] == 1
+
+
+def test_the_speech_api_relays_only_the_barge_stages(monkeypatch):
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    from emori_adapter.hostapp import speech_api
+
+    seen = []
+    app = FastAPI()
+    speech_api.mount(app, tts=None, stt=None, on_barge_stage=lambda st, body: seen.append((st, body.get("barge"))))
+    client = TestClient(app)
+    for stage in ("caps", "barge-cut", "barge-skipped", "opening-intro-first-play", "vad"):
+        client.post("/api/emori-debug", json={"type": "pokamind_emori_dbg", "stage": stage, "barge": 1})
+    client.post("/api/emori-debug", json={"type": "other", "stage": "caps", "barge": 1})
+    assert seen == [("caps", 1), ("barge-cut", 1), ("barge-skipped", 1)]
 
 
 def test_no_reading_outside_a_live_roleplay_or_while_the_robot_is_quiet():
