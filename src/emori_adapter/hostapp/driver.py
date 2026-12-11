@@ -1188,20 +1188,27 @@ _STYLE_TIP = {
                     "reflect"),
 }
 # The short line in front of the summary, by who ended the session: a head push, the
-# robot (walk-away, presence, a stalled turn, a frame that never answered), or the learner
-# inside the session page itself.
+# robot (walk-away, presence, a stalled turn, a frame that never answered), the learner
+# inside the session page itself, or the roleplay's own character, who has just said
+# goodbye in role (Pokamind kiosk tuning ``endai_v1``, end reason ``ai_goodbye``). That
+# one steps out of the role instead of ending the conversation a second time.
 ENDING_ACK = {
     "en": {
         "gesture": "Okay, let's stop there.",
         "robot": "Looks like we're done for now.",
         "learner": "Great, thank you.",
+        "ai": "That's the end of the conversation.",
     },
     "ca": {
         "gesture": "D'acord, ho deixem aquí.",
         "robot": "Sembla que per ara ja hem acabat.",
         "learner": "Molt bé, gràcies.",
+        "ai": "Aquí s'acaba la conversa.",
     },
 }
+# The end reason the session page reports when the roleplay's character ended it. The
+# robot did not decide it, so it is deliberately NOT in _ROBOT_END_REASONS.
+AI_GOODBYE_REASON = "ai_goodbye"
 # Ending a session that never got going: rendered with the rest so whichever ending uses
 # it answers from the cache.
 ENDING_CANCEL = {
@@ -1278,10 +1285,12 @@ def summary_lines(lang: Optional[str]) -> list[str]:
 
 
 def ending_kind(reason: str, *, gesture: bool = False) -> str:
-    """``gesture`` | ``robot`` | ``learner``: who ended the session, for its spoken ack."""
+    """``gesture`` | ``ai`` | ``robot`` | ``learner``: who ended the session, for its ack."""
 
     if gesture or reason == "gesture_end":
         return "gesture"
+    if reason == AI_GOODBYE_REASON:
+        return "ai"
     if reason in _ROBOT_END_REASONS:
         return "robot"
     return "learner"
@@ -1629,6 +1638,10 @@ class LiveDriver:
         # so without this the dominant abandonment path lands in ``on_completed``
         # and is stored as 'completed'. Cleared on start and on finalize.
         self._auto_end_reason: Optional[str] = None
+        # The page's own reason for an end IT started: ``ai_goodbye`` when the roleplay's
+        # character said goodbye (Pokamind kiosk tuning endai_v1). Never a robot reason.
+        # Cleared on start and on finalize, like _auto_end_reason.
+        self._frame_end_reason: Optional[str] = None
         # A person asked to end this session with a head gesture, and whether the page has
         # opened a turn yet: see request_gesture_end.
         self._gesture_end_wanted = False
@@ -2067,6 +2080,7 @@ class LiveDriver:
             # A robot-forced end belongs to the session that was running when it
             # was requested, never to this one.
             self._auto_end_reason = None
+            self._frame_end_reason = None
             self.end_requested_at = None
             self.frame_alive_at = None
             self._gesture_end_wanted = False
@@ -2517,6 +2531,13 @@ class LiveDriver:
                             else "%.1f" % (time.monotonic() - requested_at), int(recorded))
             failed = stamped.get("status") == "failed"
             gesture = self._gesture_end_wanted
+            # The character said goodbye and the page ended the session itself
+            # (endai_v1): who ended it, for the row and the ack. It changes no status:
+            # an AI end that came back with results is a completion like any other.
+            frame_reason = (AI_GOODBYE_REASON
+                            if AI_GOODBYE_REASON in (stamped.get("end_reason"),
+                                                     self._frame_end_reason)
+                            else "")
             if failed:
                 # Pokamind says its own finalize failed (the kiosk end chain posts this
                 # with no results). Whoever ended it, no outcome came back: that is an
@@ -2529,7 +2550,8 @@ class LiveDriver:
                 status=("completed" if (recorded or not (reason or gesture)) and not failed
                         else "abandoned"),
                 end_reason=reason or ("pokamind_failed" if failed
-                                      else "gesture_end" if gesture and not recorded else ""),
+                                      else frame_reason
+                                      or ("gesture_end" if gesture and not recorded else "")),
             )
         # Outside the lock, before the answer goes back to Pokamind: the finalize
         # decided the face detector goes off and could not say so under _lock.
@@ -2576,7 +2598,12 @@ class LiveDriver:
             # chain that never completes is still finalized locally.
             if self.end_requested_at is None:
                 self.end_requested_at = now
-            kind = ending_kind(self._auto_end_reason or "", gesture=self._gesture_end_wanted)
+            # The page says why it is ending (endai_v1: the character said goodbye). Only
+            # that one value is kept; anything else the frame sends is not a reason.
+            if stamped.get("reason") == AI_GOODBYE_REASON:
+                self._frame_end_reason = AI_GOODBYE_REASON
+            kind = ending_kind(self._auto_end_reason or self._frame_end_reason or "",
+                               gesture=self._gesture_end_wanted)
             preview = self.tracker.preview()
             lang = preview["lang"]
             self._farewell_done = True
@@ -2745,6 +2772,7 @@ class LiveDriver:
         # colour the NEXT one's status, and a grace clock left armed would fire the
         # local fail-safe at the session that starts next.
         self._auto_end_reason = None
+        self._frame_end_reason = None
         self.end_requested_at = None
         self.session_started_at = None
         self.frame_alive_at = None

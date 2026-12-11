@@ -136,11 +136,12 @@ NOT_STARTED_REASONS = ("session_start_failed", "session_never_started")
 # Inlined as literals (never parameters): these two queries already carry their
 # window's parameters and SQLite has no list binding. The values are constants in
 # this file, not input.
-# Who ended a session: any reason on the row names the robot's own decision, except this
-# one, where a person ended it with a head gesture and the analysis never came back.
-_PERSON_ENDED_REASONS = ("gesture_end",)
+# Who ended a session: any reason on the row names the robot's own decision, except
+# these: a person ended it with a head gesture and the analysis never came back, or the
+# roleplay's character said goodbye and the page ended it (Pokamind kiosk tuning endai_v1).
+_PERSON_ENDED_REASONS = ("gesture_end", "ai_goodbye")
 _ROBOT_ENDED_SQL = ("SUM(CASE WHEN end_reason IS NULL OR end_reason='' "
-                    "OR end_reason IN ('gesture_end') THEN 0 ELSE 1 END)")
+                    "OR end_reason IN ('gesture_end', 'ai_goodbye') THEN 0 ELSE 1 END)")
 
 
 def _robot_ended(reason: str) -> bool:

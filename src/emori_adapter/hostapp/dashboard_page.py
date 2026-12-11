@@ -156,6 +156,7 @@ a turn stalled. Pokamind still analyses most of them, so they count as completed
  er_watchdog_force_ends:"turn stalled", er_session_never_started:"never started",
  er_end_local_fallback:"no reply from Pokamind", er_gesture_end:"ended by the person, no analysis", er_preempted:"next learner arrived",
  er_session_start_failed:"session never opened",
+ er_ai_goodbye:"ended naturally (the character said goodbye)",
  er_interrupted:"interrupted (robot restarted)",
  kpi_notstarted:"Never opened", kpi_conversations:"Conversations",
  notstarted_help:"sessions whose conversation never opened - the badge was scanned but \
@@ -286,6 +287,7 @@ compten com a completades",
  er_watchdog_force_ends:"torn encallat", er_session_never_started:"no ha arrencat",
  er_end_local_fallback:"cap resposta de Pokamind", er_gesture_end:"acabada per la persona, sense an\u00e0lisi", er_preempted:"ha arribat la següent persona",
  er_session_start_failed:"la sessió no s'ha obert",
+ er_ai_goodbye:"acabada de manera natural (el personatge s'ha acomiadat)",
  er_interrupted:"interromput (el robot s'ha reiniciat)",
  kpi_notstarted:"No s'han obert", kpi_conversations:"Converses",
  notstarted_help:"sessions on la conversa no s'ha arribat a obrir: s'ha escanejat la \
