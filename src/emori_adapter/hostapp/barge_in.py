@@ -1,0 +1,649 @@
+"""Barge-in: the person talks over the robot, and the robot yields.
+
+The page cannot hear this by itself. While the robot speaks, the mic chip (XMOS XVF3800)
+removes everything that overlaps its own voice from the channel it sends to the kiosk, so
+an interruption reaches the page as near silence. Measured on robot 1 on 2026-12-11 with
+scripted interruptions over the robot's voice: a speech detector on that channel caught
+0 of 10 at every double-talk setting and at speaker volume 75 and 100.
+
+The chip itself still knows. From all four microphones, after its echo canceller, it
+reports a near-end speech flag (``DOA_VALUE_RADIANS``) and the speech energy of each
+beam (``AEC_SPENERGY_VALUES``). Both stay near zero while only the robot talks and rise
+within a few hundred milliseconds of a person speaking. Replayed by
+tests/test_barge_in.py from the recorded chip readings (10 interruptions and 6
+backchannels such as "mm-hmm" per run, a voice in front of the robot):
+
+* duck once two reads in a row hear speech: about 0.35 s after the person starts;
+* stop once the speech has gone on for 0.6 s with no gap over 0.33 s: about 1 s after
+  the person starts; backchannels only duck the voice for a moment.
+
+So the decision here is a duck-then-stop state machine over those readings:
+
+* LISTEN: the robot speaks. Two "near speech" reads in a row (flag on, or beam 0/1
+  energy over the threshold), from in front of the robot, with a face seen lately -> DUCK.
+* DUCKED: the robot's voice is turned down at once (the chip then hears the person even
+  better). Speech still going ``stop_span_s`` after it began -> STOP: the page is told to
+  stop the reply and listen. A gap longer than ``gap_s`` first -> RELEASE: a backchannel,
+  the voice comes back up and the reply goes on.
+* STOPPED: nothing more until the robot's voice has ended; then the volume is restored.
+
+``EMORI_BARGE_IN``: ``off`` (default: nothing here runs and nothing is read),
+``observe`` (reads the chip and logs what it would do, never ducks or stops), ``on``.
+The page acts on the stop only when the robot's Pokamind kiosk tuning includes
+``barge_v1``; any other page ignores the verb, and the voice comes back up when the
+reply ends or after ``stop_grace_s``, whichever is first.
+
+Everything here fails safe: no chip, no PipeWire node, a USB error -> no barge-in, the
+robot simply talks as it always has, and the voice volume is always restored. A duck
+that outlives its process (WirePlumber remembers stream volumes) is undone by the next
+hub start, whatever the mode, through a marker file.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import struct
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
+from emori_adapter.hostapp.mic_gate import FRONT_RAD, ChipDirection
+
+log = logging.getLogger("emori.hostapp.barge_in")
+
+OFF = "off"
+OBSERVE = "observe"
+ON = "on"
+
+# The verb the /session shell relays into the Pokamind frame.
+BARGE_CMD = "barge"
+
+# The chip's readings, as USB vendor requests (service, command), each answering
+# little-endian floats after a status byte: the direction and its speech flag (as the mic
+# gate reads them), and the per-beam speech energy (beams 0 and 1 are the slow beams, 2
+# the fast one, 3 the auto-selected output).
+_DOA_RESID, _DOA_CMD = 20, 19
+_ENERGY_RESID, _ENERGY_CMD = 33, 80
+_STATUS_OK = 0
+_STATUS_RETRY = 64
+# The energy read is answered "ask again" 30 to 90 times (about 0.2 ms each) before the
+# value comes, measured on robot 1; the direction read is answered at once.
+_USB_RETRIES = 200
+_USB_DEADLINE_S = 0.04
+_USB_TIMEOUT_MS = 100
+
+_WPCTL = "wpctl"
+_PW_DUMP = "pw-dump"
+_CMD_TIMEOUT_S = 2.0
+_FULL_VOLUME = 1.0
+
+# The voice-delay loopback's playback stream: after the delay, so the room hears a duck
+# at once, and carrying only the robot's voice (deploy/robot/voice-delay.sh).
+DEFAULT_DUCK_NODE = "emori_voice.output"
+# Written while the voice is ducked, removed when it is restored. The hub's cache folder
+# survives a restart and is writable by the container's user.
+DEFAULT_MARKER = "/home/pollen/.cache/emori/barge_ducked"
+
+# Actions the detector returns.
+DUCK = "duck"
+RELEASE = "release"
+STOP = "stop"
+
+
+def barge_mode() -> str:
+    """``EMORI_BARGE_IN``; anything unrecognised reads as off."""
+
+    raw = (os.environ.get("EMORI_BARGE_IN", "") or "").strip().lower()
+    return raw if raw in (OBSERVE, ON) else OFF
+
+
+def _env_float(name: str, default: float, low: float, high: float) -> float:
+    raw = (os.environ.get(name, "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        log.warning("%s=%r is not a number; using %s", name, raw, default)
+        return default
+    if not (math.isfinite(value) and low <= value <= high):
+        log.warning("%s=%s is outside %s..%s; using %s", name, raw, low, high, default)
+        return default
+    return value
+
+
+@dataclass(frozen=True)
+class BargeConfig:
+    """The measured defaults; each one can be tuned per robot through the env."""
+
+    duck_reads: int = 2                 # near-speech reads in a row before ducking
+    stop_span_s: float = 0.6            # speech this long (from its first read) -> stop
+    gap_s: float = 0.33                 # a silence longer than this ends the speech run
+    energy_threshold: float = 1.0e5     # beam 0/1 speech energy that counts as speech
+    sector_deg: float = 60.0            # accept speech within this many degrees of front
+    face_window_s: float = 8.0          # a face seen this recently (0: no face needed)
+    duck_volume: float = 0.6            # wpctl (cubic) volume while ducked: about -13 dB
+    tick_s: float = 0.055               # read pace, as measured (about 18 reads/s)
+    speaking_hold_s: float = 0.5        # a pause between sentences is still the same reply
+    stop_grace_s: float = 3.0           # page did not stop the voice by then -> un-duck
+    selfcheck_speech_s: float = 10.0    # robot speech read before the self-check judges
+    selfcheck_max_rate: float = 0.30    # near-speech share of robot speech that disables
+
+    @classmethod
+    def from_env(cls) -> "BargeConfig":
+        d = cls()
+        return cls(
+            duck_reads=int(_env_float("EMORI_BARGE_DUCK_READS", d.duck_reads, 1, 10)),
+            stop_span_s=_env_float("EMORI_BARGE_STOP_SPAN_S", d.stop_span_s, 0.2, 3.0),
+            gap_s=_env_float("EMORI_BARGE_GAP_S", d.gap_s, 0.1, 1.5),
+            energy_threshold=_env_float("EMORI_BARGE_ENERGY", d.energy_threshold, 1.0, 1.0e9),
+            sector_deg=_env_float("EMORI_BARGE_SECTOR_DEG", d.sector_deg, 5.0, 90.0),
+            face_window_s=_env_float("EMORI_BARGE_FACE_S", d.face_window_s, 0.0, 60.0),
+            duck_volume=_env_float("EMORI_BARGE_DUCK_VOLUME", d.duck_volume, 0.0, 1.0),
+            stop_grace_s=_env_float("EMORI_BARGE_STOP_GRACE_S", d.stop_grace_s, 0.5, 15.0),
+        )
+
+
+@dataclass(frozen=True)
+class ChipReading:
+    """One look at the chip: direction (radians, in the chip's frame: 0 left, pi/2 front,
+    pi right), its speech flag, and beams 0 and 1's speech energies (None when that part
+    of the read failed)."""
+
+    angle: float
+    speech: bool
+    energies: Optional[tuple[float, float]] = None
+
+
+class ChipSpeech(ChipDirection):
+    """The mic gate's chip connection, read the way Pollen's own control tool reads it: a
+    status byte of 64 means "ask again", and the answer follows within a millisecond."""
+
+    def read_all(self) -> Optional[ChipReading]:
+        try:
+            doa = self._floats(_DOA_RESID, _DOA_CMD, 2)
+        except Exception:  # noqa: BLE001 - a USB fault is "no evidence", never an error
+            self._device = None
+            self._failed_at = time.monotonic()
+            log.debug("direction read failed", exc_info=True)
+            return None
+        if doa is None or not all(math.isfinite(v) for v in doa):
+            return None
+        try:
+            energy = self._floats(_ENERGY_RESID, _ENERGY_CMD, 4)
+        except Exception:  # noqa: BLE001
+            log.debug("energy read failed", exc_info=True)
+            energy = None
+        energies = None
+        if energy is not None and all(math.isfinite(v) for v in energy[:2]):
+            energies = (energy[0], energy[1])
+        return ChipReading(angle=doa[0], speech=doa[1] > 0.0, energies=energies)
+
+    def _floats(self, resid: int, cmd: int, count: int) -> Optional[tuple[float, ...]]:
+        device = self._open()
+        if device is None:
+            return None
+        usb = self._usb
+        request = usb.util.build_request_type(
+            usb.util.CTRL_IN, usb.util.CTRL_TYPE_VENDOR, usb.util.CTRL_RECIPIENT_DEVICE)
+        length = 4 * count + 1
+        deadline = time.monotonic() + _USB_DEADLINE_S
+        for _ in range(_USB_RETRIES):
+            raw = bytes(device.ctrl_transfer(request, 0, 0x80 | cmd, resid, length,
+                                             _USB_TIMEOUT_MS))
+            if raw and raw[0] == _STATUS_RETRY:
+                if time.monotonic() > deadline:
+                    return None
+                continue
+            if len(raw) < length or raw[0] != _STATUS_OK:
+                return None
+            return struct.unpack("<" + "f" * count, raw[1:length])
+        return None
+
+
+class BargeDetector:
+    """The duck-then-stop decision, fed one chip reading at a time. Pure: no I/O, no clock.
+
+    ``feed`` returns DUCK, RELEASE, STOP or None. It starts over whenever the robot's
+    voice is not playing, so every reply starts clean.
+    """
+
+    LISTEN = "listen"
+    DUCKED = "ducked"
+    STOPPED = "stopped"
+
+    def __init__(self, config: BargeConfig) -> None:
+        self.config = config
+        self.new_session()
+
+    def new_session(self) -> None:
+        self.disabled = False
+        self.state = self.LISTEN
+        self._run = 0
+        self._run_start = 0.0
+        self._last_near = 0.0
+        self._speech_s = 0.0
+        self._near_s = 0.0
+        self._last_t: Optional[float] = None
+        self.near_rate = 0.0
+
+    # -- the gates ---------------------------------------------------------------------
+    def near_speech(self, reading: Optional[ChipReading]) -> bool:
+        """Does this reading hear a person speaking, in front of the robot?"""
+
+        if reading is None:
+            return False
+        loud = False
+        if reading.energies is not None:
+            loud = max(reading.energies) > self.config.energy_threshold
+        if not (reading.speech or loud):
+            return False
+        off_front = abs(math.degrees(reading.angle - FRONT_RAD))
+        return off_front <= self.config.sector_deg
+
+    def _face_ok(self, face_age: Optional[float]) -> bool:
+        if self.config.face_window_s <= 0 or face_age is None:
+            # No face requirement, or no face signal on this robot: never block on it.
+            return True
+        return face_age <= self.config.face_window_s
+
+    # -- the state machine ---------------------------------------------------------------
+    def feed(self, now: float, reading: Optional[ChipReading], robot_speaking: bool,
+             face_age: Optional[float] = None) -> Optional[str]:
+        dt = 0.0 if self._last_t is None else max(0.0, min(0.5, now - self._last_t))
+        self._last_t = now
+        if not robot_speaking:
+            was_ducked = self.state == self.DUCKED
+            self.state = self.LISTEN
+            self._run = 0
+            return RELEASE if was_ducked else None
+        near = self.near_speech(reading)
+        if reading is not None:
+            # Every look at the chip while the robot speaks, whatever the state: an echo
+            # that leaks through holds the voice ducked, so counting only while listening
+            # would never see it.
+            self._selfcheck(dt, near)
+        if self.disabled:
+            if self.state == self.DUCKED:
+                self.state = self.LISTEN
+                return RELEASE
+            return None
+        if self.state == self.STOPPED:
+            return None
+        if self.state == self.LISTEN:
+            if not near:
+                self._run = 0
+                return None
+            if self._run == 0:
+                self._run_start = now
+            self._run += 1
+            self._last_near = now
+            if self._run >= self.config.duck_reads and self._face_ok(face_age):
+                self.state = self.DUCKED
+                return DUCK
+            return None
+        # DUCKED
+        if near:
+            self._last_near = now
+            if now - self._run_start >= self.config.stop_span_s and self._face_ok(face_age):
+                self.state = self.STOPPED
+                return STOP
+            return None
+        if now - self._last_near > self.config.gap_s:
+            self.state = self.LISTEN
+            self._run = 0
+            return RELEASE
+        return None
+
+    def _selfcheck(self, dt: float, near: bool) -> None:
+        """The robot's own voice must not read as a person. If too much of its speech does
+        (a room or a volume where the echo leaks through), barge-in stays off for the rest
+        of the session: a robot that cannot be interrupted is the old robot, one that
+        interrupts itself is broken."""
+
+        self._speech_s += dt
+        if near:
+            self._near_s += dt
+        if self._speech_s > 0:
+            self.near_rate = self._near_s / self._speech_s
+        if (not self.disabled and self._speech_s >= self.config.selfcheck_speech_s
+                and self.near_rate > self.config.selfcheck_max_rate):
+            self.disabled = True
+            log.warning("[BARGE] off for this session: near speech in %.0f%% of %.0f s of "
+                        "robot speech", 100 * self.near_rate, self._speech_s)
+
+
+class VoiceDucker:
+    """Turns the robot's voice stream down and back up with wpctl, from its own thread so
+    a 0.1 s wpctl call never holds up a chip read. Never raises.
+
+    ``set_target`` is latest-wins. ``restore_now`` is synchronous, for shutdown and start.
+    """
+
+    def __init__(self, node_name: str = DEFAULT_DUCK_NODE, *, marker: Optional[str] = DEFAULT_MARKER,
+                 run: Optional[Callable[..., Any]] = None) -> None:
+        self.node_name = node_name
+        self.marker = marker
+        self._run = run if run is not None else subprocess.run
+        self._node_id: Optional[int] = None
+        self._target = _FULL_VOLUME
+        self._applied: Optional[float] = None
+        self._cv = threading.Condition()
+        self._apply_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._closed = False
+
+    @property
+    def ducked(self) -> bool:
+        with self._cv:
+            return self._target < _FULL_VOLUME or (
+                self._applied is not None and self._applied < _FULL_VOLUME)
+
+    # -- requests ------------------------------------------------------------------------
+    def set_target(self, volume: float) -> None:
+        with self._cv:
+            if self._closed:
+                return
+            self._target = volume
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._worker, name="barge-duck",
+                                                daemon=True)
+                self._thread.start()
+            self._cv.notify_all()
+
+    def duck(self, volume: float) -> None:
+        self.set_target(volume)
+
+    def restore(self) -> None:
+        self.set_target(_FULL_VOLUME)
+
+    def restore_now(self) -> bool:
+        """Full volume, now, on this thread (start-up and shut-down)."""
+
+        with self._cv:
+            self._target = _FULL_VOLUME
+        return self._apply(_FULL_VOLUME)
+
+    def close(self) -> None:
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=3.0)
+        self.restore_now()
+
+    # -- the worker ----------------------------------------------------------------------
+    def _worker(self) -> None:
+        while True:
+            with self._cv:
+                while not self._closed and self._target == self._applied:
+                    self._cv.wait(1.0)
+                if self._closed:
+                    return
+                target = self._target
+            if not self._apply(target):
+                # No node (yet) or wpctl failed: try again shortly rather than spin.
+                with self._cv:
+                    self._cv.wait(0.5)
+
+    def _apply(self, volume: float) -> bool:
+        with self._apply_lock:
+            if volume < _FULL_VOLUME:
+                self._write_marker()
+            node = self._resolve()
+            ok = node is not None and self._set(node, volume)
+            if ok:
+                with self._cv:
+                    self._applied = volume
+                if volume >= _FULL_VOLUME:
+                    self._clear_marker()
+            return ok
+
+    def _resolve(self) -> Optional[int]:
+        if self._node_id is not None:
+            return self._node_id
+        try:
+            out = self._run([_PW_DUMP], capture_output=True, text=True, timeout=_CMD_TIMEOUT_S,
+                            check=False)
+            objects = json.loads(getattr(out, "stdout", "") or "[]")
+        except Exception:  # noqa: BLE001
+            log.debug("pw-dump failed", exc_info=True)
+            return None
+        for obj in objects if isinstance(objects, list) else []:
+            if not isinstance(obj, dict):
+                continue
+            props = (obj.get("info") or {}).get("props") or {}
+            if props.get("node.name") == self.node_name and isinstance(obj.get("id"), int):
+                self._node_id = obj["id"]
+                return self._node_id
+        return None
+
+    def _set(self, node: int, volume: float) -> bool:
+        try:
+            result = self._run([_WPCTL, "set-volume", str(node), f"{volume:.2f}"],
+                               capture_output=True, text=True, timeout=_CMD_TIMEOUT_S, check=False)
+        except Exception:  # noqa: BLE001
+            self._node_id = None
+            return False
+        if getattr(result, "returncode", 1) != 0:
+            self._node_id = None  # the node may have been recreated; look it up again
+            return False
+        return True
+
+    def _write_marker(self) -> None:
+        if not self.marker:
+            return
+        try:
+            with open(self.marker, "w", encoding="utf-8") as fh:
+                fh.write(self.node_name + "\n")
+        except OSError:
+            log.debug("could not write %s", self.marker, exc_info=True)
+
+    def _clear_marker(self) -> None:
+        if not self.marker:
+            return
+        try:
+            os.remove(self.marker)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            log.debug("could not remove %s", self.marker, exc_info=True)
+
+
+def undo_leftover_duck(marker: str = DEFAULT_MARKER, *,
+                       run: Optional[Callable[..., Any]] = None) -> bool:
+    """At hub start, in every mode: a duck the previous process never undid is undone.
+
+    WirePlumber restores a stream's last volume when the stream comes back, so a hub that
+    died while the voice was ducked would otherwise leave the robot quiet for good, even
+    with barge-in switched off. Costs one ``os.path.exists`` when nothing was left.
+    """
+
+    try:
+        if not os.path.exists(marker):
+            return False
+        with open(marker, encoding="utf-8") as fh:
+            node = (fh.read().strip() or DEFAULT_DUCK_NODE)
+    except OSError:
+        return False
+    ok = VoiceDucker(node, marker=marker, run=run).restore_now()
+    log.warning("[BARGE] the voice was left ducked by an earlier run: restored=%s", ok)
+    return ok
+
+
+@dataclass
+class BargeCounters:
+    ducks: int = 0
+    releases: int = 0
+    stops: int = 0
+    disabled_sessions: int = 0
+    sessions: int = 0
+    reads: int = 0
+    failed_reads: int = 0
+    last: dict = field(default_factory=dict)
+
+
+class BargeWatcher:
+    """One thread: while a roleplay is live and the robot speaks, read the chip and act."""
+
+    def __init__(self, mode: str, *,
+                 session_live: Callable[[], bool],
+                 robot_speaking: Callable[[], bool],
+                 send_stop: Callable[[], Any],
+                 drop_stop: Callable[[], Any] = lambda: None,
+                 face_age: Callable[[], Optional[float]] = lambda: None,
+                 config: Optional[BargeConfig] = None,
+                 chip: Optional[ChipSpeech] = None,
+                 ducker: Optional[VoiceDucker] = None,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.mode = mode
+        self.config = config or BargeConfig.from_env()
+        self.chip = chip if chip is not None else ChipSpeech()
+        self.session_live = session_live
+        self.robot_speaking = robot_speaking
+        self.send_stop = send_stop
+        self.drop_stop = drop_stop
+        self.face_age = face_age
+        self.ducker = ducker if ducker is not None else VoiceDucker(
+            os.environ.get("EMORI_BARGE_DUCK_NODE", DEFAULT_DUCK_NODE))
+        self.clock = clock
+        self.detector = BargeDetector(self.config)
+        self.counters = BargeCounters()
+        self._live = False
+        self._voice_seen_at: Optional[float] = None
+        self._stopped_at: Optional[float] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    # -- lifecycle -------------------------------------------------------------------------
+    def start(self) -> None:
+        if self.mode == OFF or self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._loop, name="barge-in", daemon=True)
+        self._thread.start()
+        log.warning("[BARGE] watcher started: mode %s, duck after %d reads to %.2f, stop "
+                    "after %.2f s of speech (gaps <= %.2f s), sector +-%.0f deg, face %.0f s",
+                    self.mode, self.config.duck_reads, self.config.duck_volume,
+                    self.config.stop_span_s, self.config.gap_s, self.config.sector_deg,
+                    self.config.face_window_s)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if self.mode == ON:
+            self.ducker.close()
+
+    # -- the loop ------------------------------------------------------------------------
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            started = self.clock()
+            try:
+                self.tick(started)
+            except Exception:  # noqa: BLE001 - the watcher must never take the hub down
+                log.warning("[BARGE] tick failed", exc_info=True)
+            pace = self.config.tick_s if self._live else 0.25
+            spare = pace - (self.clock() - started)
+            if spare > 0:
+                self._stop.wait(spare)
+
+    def tick(self, now: float) -> Optional[str]:
+        live = bool(self.session_live())
+        if live != self._live:
+            self._live = live
+            self._session_edge(live)
+        if not live:
+            return None
+        voice = bool(self.robot_speaking())
+        if voice:
+            self._voice_seen_at = now
+        speaking = self._voice_seen_at is not None and (
+            now - self._voice_seen_at) <= self.config.speaking_hold_s
+        reading = None
+        if speaking and not self.detector.disabled and self.detector.state != BargeDetector.STOPPED:
+            reading = self.chip.read_all()
+            self.counters.reads += 1
+            if reading is None:
+                self.counters.failed_reads += 1
+        was_disabled = self.detector.disabled
+        action = self.detector.feed(now, reading, speaking, self._face_age())
+        if self.detector.disabled and not was_disabled:
+            self.counters.disabled_sessions += 1
+        # After a stop the voice stays ducked until the reply has ended; a page that did
+        # not stop it (no barge_v1, an old build) gets the voice back after the grace.
+        if self._stopped_at is not None and (
+                not voice or now - self._stopped_at > self.config.stop_grace_s):
+            self._stopped_at = None
+            self._restore()
+        if action is not None:
+            self._act(action, now, reading)
+        return action
+
+    def _session_edge(self, live: bool) -> None:
+        self.detector.new_session()
+        self._voice_seen_at = None
+        self._stopped_at = None
+        if live:
+            self.counters.sessions += 1
+        else:
+            # A stop the page never collected belongs to the session that just ended.
+            try:
+                self.drop_stop()
+            except Exception:  # noqa: BLE001
+                log.debug("could not drop a stale barge", exc_info=True)
+        if self.mode == ON:
+            self.ducker.restore()
+
+    def _act(self, action: str, now: float, reading: Optional[ChipReading]) -> None:
+        angle = round(math.degrees(reading.angle)) if reading is not None else None
+        face = self._face_age()
+        self.counters.last = {"action": action, "angle_deg": angle, "face_age_s": face,
+                              "near_rate": round(self.detector.near_rate, 3)}
+        if action == DUCK:
+            self.counters.ducks += 1
+        elif action == RELEASE:
+            self.counters.releases += 1
+        elif action == STOP:
+            self.counters.stops += 1
+        log.warning("[BARGE] %s%s (direction %s deg, face %s s ago)",
+                    "would " if self.mode == OBSERVE else "", action, angle, face)
+        if self.mode != ON:
+            return
+        if action == DUCK:
+            self.ducker.duck(self.config.duck_volume)
+        elif action == RELEASE:
+            self._restore()
+        elif action == STOP:
+            self._stopped_at = now
+            try:
+                self.send_stop()
+            except Exception:  # noqa: BLE001
+                log.warning("[BARGE] the stop could not be queued", exc_info=True)
+                self._stopped_at = None
+                self._restore()
+
+    def _face_age(self) -> Optional[float]:
+        try:
+            age = self.face_age()
+        except Exception:  # noqa: BLE001
+            return None
+        return None if age is None else round(float(age), 2)
+
+    def _restore(self) -> None:
+        if self.mode == ON and self.ducker.ducked:
+            self.ducker.restore()
+
+    def status(self) -> dict:
+        c = self.counters
+        return {"mode": self.mode, "live": self._live, "disabled": self.detector.disabled,
+                "state": self.detector.state,
+                "ducked": self.ducker.ducked if self.mode == ON else False,
+                "ducks": c.ducks, "releases": c.releases, "stops": c.stops,
+                "sessions": c.sessions, "disabled_sessions": c.disabled_sessions,
+                "reads": c.reads, "failed_reads": c.failed_reads, "last": c.last}

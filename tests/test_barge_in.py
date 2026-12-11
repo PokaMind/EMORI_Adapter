@@ -1,0 +1,537 @@
+"""Barge-in (hostapp/barge_in.py): the decision replayed on real chip readings, the duck that
+must always come back up, and the watcher's gates."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import statistics
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from emori_adapter.hostapp import barge_in, pages, server
+from emori_adapter.hostapp.barge_in import (
+    DUCK, OBSERVE, OFF, ON, RELEASE, STOP, BargeConfig, BargeDetector, BargeWatcher,
+    ChipReading, VoiceDucker, barge_mode, undo_leftover_duck)
+from emori_adapter.hostapp.mic_gate import FRONT_RAD
+
+FIXTURES = Path(__file__).parent / "fixtures" / "barge_in"
+FRONT = FRONT_RAD
+
+
+def _near(angle: float = FRONT) -> ChipReading:
+    return ChipReading(angle=angle, speech=True, energies=(0.0, 0.0))
+
+
+def _quiet(angle: float = FRONT) -> ChipReading:
+    return ChipReading(angle=angle, speech=False, energies=(10.0, 10.0))
+
+
+# --- the decision, replayed on the recorded chip readings --------------------------------
+
+def _load(run: str) -> list[tuple[float, ChipReading]]:
+    with gzip.open(FIXTURES / f"{run}.csv.gz", "rt", encoding="utf-8") as fh:
+        next(fh)
+        rows = [line.strip().split(",") for line in fh if line.strip()]
+    return [(float(t), ChipReading(angle=float(a), speech=s == "1", energies=(float(e0), float(e1))))
+            for t, a, s, e0, e1 in rows]
+
+
+def _replay(run: str, config: BargeConfig = BargeConfig()) -> dict:
+    """The robot speaks through the run; after a stop it is silent (the page stopped the
+    reply) until the person's speech has ended, as on the robot."""
+
+    meta = json.loads((FIXTURES / "events.json").read_text(encoding="utf-8"))
+    offset = meta["runs"][run]["offset"]
+    lo, hi = (edge + offset for edge in meta["speech_window"])
+    detector = BargeDetector(config)
+    ducks, stops = [], []
+    silenced, last_near = False, -9.0
+    for t, reading in _load(run):
+        if detector.near_speech(reading):
+            last_near = t
+        if silenced and t - last_near > config.gap_s:
+            silenced = False
+        speaking = lo <= t <= hi and not silenced
+        action = detector.feed(t, reading if speaking else None, speaking, 1.0)
+        if action == DUCK:
+            ducks.append(t)
+        elif action == STOP:
+            stops.append(t)
+            silenced = True
+    windows = [(e["robot_t"] + 1.6 + offset, e["robot_t"] + 1.6 + offset + e["dur"] + 0.6, e["kind"])
+               for e in meta["events"]]
+
+    def inside(t: float) -> bool:
+        return any(a <= t <= b for a, b, _ in windows)
+
+    latencies, backchannel_stops = [], 0
+    for a, b, kind in windows:
+        hit = [s for s in stops if a <= s <= b]
+        if kind == "I" and hit:
+            latencies.append(hit[0] - a)
+        if kind == "B" and hit:
+            backchannel_stops += 1
+    return {"interruptions": sum(k == "I" for *_, k in windows),
+            "backchannels": sum(k == "B" for *_, k in windows),
+            "stopped": len(latencies), "latencies": latencies,
+            "backchannel_stops": backchannel_stops,
+            "false_stops": sum(not inside(s) for s in stops),
+            "false_ducks": sum(not inside(d) for d in ducks),
+            "disabled": detector.disabled}
+
+
+def test_at_speaker_75_it_stops_nearly_every_interruption_and_no_backchannel():
+    runs = [_replay("speaker75_a"), _replay("speaker75_b")]
+    stopped = sum(r["stopped"] for r in runs)
+    latencies = [x for r in runs for x in r["latencies"]]
+    assert sum(r["interruptions"] for r in runs) == 20
+    assert stopped >= 19
+    assert statistics.median(latencies) <= 1.1
+    assert max(latencies) <= 1.9
+    assert sum(r["backchannel_stops"] for r in runs) == 0
+    assert sum(r["false_stops"] for r in runs) == 0
+    assert sum(r["false_ducks"] for r in runs) <= 1
+    assert not any(r["disabled"] for r in runs)
+
+
+def test_at_speaker_100_without_a_duck_it_misses_but_never_stops_wrongly():
+    # Recorded with no duck: the robot's full voice masks most of an interruption, so the
+    # live duck is what makes the stop. What must hold whatever the volume: nothing stops
+    # the robot that should not, and its own voice never switches barge-in off.
+    r = _replay("speaker100")
+    assert r["backchannel_stops"] == 0
+    assert r["false_stops"] == 0
+    assert r["false_ducks"] <= 1
+    assert not r["disabled"]
+
+
+# --- the decision, step by step ----------------------------------------------------------
+
+def _feed(detector: BargeDetector, start: float, readings, *, speaking: bool = True,
+          step: float = 0.055, face_age=1.0):
+    actions, t = [], start
+    for reading in readings:
+        actions.append(detector.feed(t, reading, speaking, face_age))
+        t += step
+    return actions, t
+
+
+def test_what_counts_as_near_speech():
+    d = BargeDetector(BargeConfig())
+    assert d.near_speech(_near())
+    assert d.near_speech(ChipReading(FRONT, False, (2.0e5, 0.0)))   # energy alone
+    assert d.near_speech(ChipReading(FRONT, False, (0.0, 2.0e5)))
+    assert not d.near_speech(ChipReading(FRONT, False, (9.0e4, 9.0e4)))
+    assert not d.near_speech(ChipReading(FRONT, False, None))
+    assert not d.near_speech(None)
+    assert d.near_speech(_near(FRONT + math.radians(59)))
+    assert not d.near_speech(_near(FRONT + math.radians(61)))   # from the side
+    assert not d.near_speech(_near(FRONT - math.radians(70)))
+
+
+def test_two_near_reads_duck_and_continued_speech_stops():
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 14)
+    assert actions[0] is None
+    assert actions[1] == DUCK
+    assert actions.count(STOP) == 1
+    stop_at = actions.index(STOP) * 0.055
+    assert 0.6 <= stop_at < 0.7
+    assert d.state == BargeDetector.STOPPED
+
+
+def test_a_backchannel_only_dips_the_voice():
+    d = BargeDetector(BargeConfig())
+    actions, t = _feed(d, 0.0, [_near()] * 6 + [_quiet()] * 8)
+    assert actions.count(DUCK) == 1
+    assert actions.count(RELEASE) == 1
+    assert STOP not in actions
+    assert d.state == BargeDetector.LISTEN
+
+
+def test_short_gaps_inside_a_sentence_keep_the_run():
+    d = BargeDetector(BargeConfig())
+    pattern = [_near(), _near(), _near(), _quiet(), _quiet(), _quiet(), _near(), _near(),
+               _quiet(), _quiet(), _near(), _near(), _near()]
+    actions, _ = _feed(d, 0.0, pattern)
+    assert RELEASE not in actions
+    assert STOP in actions
+
+
+def test_one_stray_read_does_nothing():
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near(), _quiet(), _near(), _quiet(), _near(), _quiet()])
+    assert actions == [None] * 6
+
+
+def test_stopped_stays_quiet_until_the_voice_ends_then_starts_clean():
+    d = BargeDetector(BargeConfig())
+    _, t = _feed(d, 0.0, [_near()] * 14)
+    actions, t = _feed(d, t, [_near()] * 20)
+    assert actions == [None] * 20
+    assert d.feed(t, None, False) is None           # the voice ended
+    assert d.state == BargeDetector.LISTEN
+    actions, _ = _feed(d, t + 1.0, [_near()] * 2)
+    assert actions[-1] == DUCK
+
+
+def test_the_voice_ending_while_ducked_releases():
+    d = BargeDetector(BargeConfig())
+    _feed(d, 0.0, [_near()] * 3)
+    assert d.state == BargeDetector.DUCKED
+    assert d.feed(1.0, None, False) == RELEASE
+
+
+def test_a_stale_face_blocks_and_no_face_signal_does_not():
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=30.0)
+    assert actions == [None] * 14
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=None)
+    assert STOP in actions
+
+
+def test_a_robot_that_hears_itself_switches_barge_in_off_for_the_session():
+    d = BargeDetector(BargeConfig())
+    # A person who keeps saying "mm-hmm": a fifth of the reads, never enough to switch off.
+    burst = [_near(), _near(), _quiet(), _quiet(), _quiet(), _quiet(), _quiet(), _quiet(),
+             _quiet(), _quiet()]
+    t = 0.0
+    for _ in range(80):
+        _, t = _feed(d, t, burst)
+    assert not d.disabled
+    d = BargeDetector(BargeConfig())
+    heavy = [_near(), _near(), _quiet(), _quiet()]
+    actions_all = []
+    t = 0.0
+    for _ in range(200):
+        actions, t = _feed(d, t, heavy)
+        actions_all += actions
+        if d.disabled:
+            break
+    # An echo leaking through: half the reads hear "speech" while the voice stays ducked.
+    # Over the limit once 10 s of the robot's speech have been read.
+    assert d.disabled
+    assert 10.0 <= t <= 11.0
+    actions, _ = _feed(d, t, [_near()] * 20)
+    assert all(a in (None, RELEASE) for a in actions)
+    d.new_session()
+    assert not d.disabled
+
+
+# --- the duck ----------------------------------------------------------------------------
+
+class _FakeRun:
+    def __init__(self, node_id: int = 40, fail_set: int = 0):
+        self.calls: list[list[str]] = []
+        self.node_id = node_id
+        self.fail_set = fail_set
+        self.lock = threading.Lock()
+
+    def __call__(self, argv, **_kwargs):
+        with self.lock:
+            self.calls.append(list(argv))
+        if argv[0] == "pw-dump":
+            objs = [{"id": 7, "info": {"props": {"node.name": "other"}}},
+                    {"id": self.node_id, "info": {"props": {"node.name": "emori_voice.output"}}}]
+            return SimpleNamespace(stdout=json.dumps(objs), returncode=0)
+        if self.fail_set > 0:
+            self.fail_set -= 1
+            return SimpleNamespace(stdout="", returncode=1)
+        return SimpleNamespace(stdout="", returncode=0)
+
+    def volumes(self) -> list[str]:
+        with self.lock:
+            return [c[3] for c in self.calls if c[:2] == ["wpctl", "set-volume"]]
+
+
+def _wait(predicate, timeout: float = 2.0) -> bool:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_the_duck_sets_the_voice_stream_and_marks_it_until_restored(tmp_path):
+    run = _FakeRun()
+    marker = tmp_path / "barge_ducked"
+    ducker = VoiceDucker(marker=str(marker), run=run)
+    ducker.duck(0.6)
+    assert _wait(lambda: run.volumes() == ["0.60"])
+    assert ["wpctl", "set-volume", "40", "0.60"] in run.calls
+    assert marker.exists() and ducker.ducked
+    ducker.restore()
+    assert _wait(lambda: run.volumes() == ["0.60", "1.00"])
+    assert _wait(lambda: not marker.exists())
+    assert not ducker.ducked
+    ducker.close()
+    assert run.volumes()[-1] == "1.00"
+
+
+def test_a_failed_wpctl_looks_the_node_up_again_and_retries(tmp_path):
+    run = _FakeRun(fail_set=1)
+    ducker = VoiceDucker(marker=str(tmp_path / "m"), run=run)
+    ducker.duck(0.6)
+    assert _wait(lambda: run.volumes().count("0.60") == 2, timeout=3.0)
+    assert sum(c[0] == "pw-dump" for c in run.calls) == 2
+    ducker.close()
+
+
+def test_no_voice_node_never_raises(tmp_path):
+    def run(argv, **_kwargs):
+        if argv[0] == "pw-dump":
+            return SimpleNamespace(stdout="[]", returncode=0)
+        raise AssertionError("no wpctl without a node")
+
+    ducker = VoiceDucker(marker=str(tmp_path / "m"), run=run)
+    assert ducker.restore_now() is False
+    ducker.duck(0.6)
+    ducker.close()
+
+
+def test_a_duck_left_by_a_dead_run_is_undone_at_start(tmp_path):
+    marker = tmp_path / "barge_ducked"
+    marker.write_text("emori_voice.output\n", encoding="utf-8")
+    run = _FakeRun()
+    assert undo_leftover_duck(str(marker), run=run) is True
+    assert run.volumes() == ["1.00"]
+    assert not marker.exists()
+
+
+def test_nothing_left_behind_costs_nothing(tmp_path):
+    run = _FakeRun()
+    assert undo_leftover_duck(str(tmp_path / "absent"), run=run) is False
+    assert run.calls == []
+
+
+# --- the watcher -------------------------------------------------------------------------
+
+class _Chip:
+    def __init__(self):
+        self.reading: ChipReading | None = _quiet()
+        self.reads = 0
+
+    def read_all(self):
+        self.reads += 1
+        return self.reading
+
+
+class _Ducker:
+    def __init__(self):
+        self.events: list[str] = []
+        self._ducked = False
+
+    @property
+    def ducked(self):
+        return self._ducked
+
+    def duck(self, volume):
+        self.events.append(f"duck {volume}")
+        self._ducked = True
+
+    def restore(self):
+        self.events.append("restore")
+        self._ducked = False
+
+    def close(self):
+        self.events.append("close")
+        self._ducked = False
+
+
+def _watcher(mode=ON, **kw):
+    state = SimpleNamespace(live=True, voice=True, stops=0, dropped=0)
+
+    def send_stop():
+        state.stops += 1
+
+    def drop_stop():
+        state.dropped += 1
+
+    chip, ducker = _Chip(), _Ducker()
+    w = BargeWatcher(mode, session_live=lambda: state.live, robot_speaking=lambda: state.voice,
+                     send_stop=kw.pop("send_stop", send_stop), drop_stop=drop_stop,
+                     face_age=lambda: 1.0, config=BargeConfig(), chip=chip, ducker=ducker, **kw)
+    return w, state, chip, ducker
+
+
+def _ticks(w, start, n, step=0.055):
+    actions, t = [], start
+    for _ in range(n):
+        actions.append(w.tick(t))
+        t += step
+    return actions, t
+
+
+def test_on_it_ducks_then_asks_the_page_to_stop():
+    w, state, chip, ducker = _watcher()
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _near()
+    actions, t = _ticks(w, t, 14)
+    assert DUCK in actions and STOP in actions
+    assert state.stops == 1
+    assert "duck 0.6" in ducker.events
+    # The page stopped the reply: the voice ends and the volume comes back up.
+    state.voice = False
+    chip.reading = _quiet()
+    _ticks(w, t, 12)
+    assert ducker.events[-1] == "restore"
+    assert not ducker.ducked
+
+
+def test_a_page_that_ignores_the_stop_gets_the_voice_back_after_the_grace():
+    w, state, chip, ducker = _watcher()
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 14)
+    assert state.stops == 1 and ducker.ducked
+    chip.reading = _quiet()
+    _, t = _ticks(w, t, int(2.5 / 0.055))
+    assert ducker.ducked            # still inside the grace, voice still playing
+    _, t = _ticks(w, t, int(1.0 / 0.055))
+    assert not ducker.ducked
+    chip.reading = _near()
+    _, t = _ticks(w, t, 20)
+    assert state.stops == 1         # one stop per reply
+
+
+def test_observe_decides_and_touches_nothing():
+    w, state, chip, ducker = _watcher(OBSERVE)
+    chip.reading = _near()
+    actions, _ = _ticks(w, 0.0, 14)
+    assert DUCK in actions and STOP in actions
+    assert state.stops == 0
+    assert ducker.events == []
+
+
+def test_no_reading_outside_a_live_roleplay_or_while_the_robot_is_quiet():
+    w, state, chip, ducker = _watcher()
+    state.live = False
+    _ticks(w, 0.0, 20)
+    assert chip.reads == 0
+    state.live, state.voice = True, False
+    _ticks(w, 2.0, 20)
+    assert chip.reads == 0
+
+
+def test_a_pause_between_sentences_is_still_the_same_reply():
+    w, state, chip, ducker = _watcher()
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 4)
+    assert ducker.ducked
+    state.voice = False               # 0.3 s between two sentences
+    actions, t = _ticks(w, t, 5)
+    assert RELEASE not in actions
+    state.voice = True
+    actions, t = _ticks(w, t, 10)
+    assert STOP in actions
+
+
+def test_the_session_ending_drops_an_uncollected_stop_and_restores():
+    w, state, chip, ducker = _watcher()
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 14)
+    assert state.stops == 1
+    state.live = False
+    w.tick(t)
+    assert state.dropped == 1
+    assert not ducker.ducked
+    state.live = True
+    w.tick(t + 0.1)
+    assert w.counters.sessions == 2
+
+
+def test_a_stop_that_cannot_be_queued_restores_the_voice():
+    def send_stop():
+        raise RuntimeError("slot")
+
+    w, state, chip, ducker = _watcher(send_stop=send_stop)
+    chip.reading = _near()
+    _ticks(w, 0.0, 14)
+    assert not ducker.ducked
+
+
+def test_status_reports_mode_and_counts():
+    w, state, chip, ducker = _watcher()
+    chip.reading = _near()
+    _ticks(w, 0.0, 14)
+    st = w.status()
+    assert st["mode"] == ON and st["stops"] == 1 and st["ducks"] == 1
+    assert st["last"]["action"] == STOP
+
+
+def test_off_starts_no_thread():
+    w, *_ = _watcher(OFF)
+    w.start()
+    assert w._thread is None
+    w.stop()
+
+
+@pytest.mark.parametrize("raw,expected", [("", OFF), ("off", OFF), ("on", ON), (" ON ", ON),
+                                          ("observe", OBSERVE), ("yes", OFF), ("1", OFF)])
+def test_anything_unrecognised_reads_as_off(monkeypatch, raw, expected):
+    monkeypatch.setenv("EMORI_BARGE_IN", raw)
+    assert barge_mode() == expected
+
+
+def test_tuning_values_out_of_range_fall_back(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_STOP_SPAN_S", "0.8")
+    monkeypatch.setenv("EMORI_BARGE_GAP_S", "nonsense")
+    monkeypatch.setenv("EMORI_BARGE_DUCK_VOLUME", "4")
+    cfg = BargeConfig.from_env()
+    assert cfg.stop_span_s == 0.8
+    assert cfg.gap_s == BargeConfig().gap_s
+    assert cfg.duck_volume == BargeConfig().duck_volume
+
+
+# --- the hub wiring ----------------------------------------------------------------------
+
+def _driver():
+    queued: list[str] = []
+    d = SimpleNamespace(tracker=SimpleNamespace(active=True), end_requested_at=None)
+    d.enqueue_cmd_if_empty = lambda cmd: (queued.append(cmd), True)[1]
+    d.pop_cmd = lambda only=None: queued.pop() if queued and (only is None or queued[-1] in only) else None
+    return d, queued
+
+
+def test_the_hub_builds_nothing_when_off(monkeypatch):
+    monkeypatch.delenv("EMORI_BARGE_IN", raising=False)
+    d, _ = _driver()
+    assert server._build_barge(d, SimpleNamespace(active=False), lambda: None) is None
+
+
+def test_the_hub_needs_the_voice_link(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_IN", "on")
+    d, _ = _driver()
+    assert server._build_barge(d, None, lambda: None) is None
+
+
+def test_the_hub_listens_only_in_a_live_roleplay_and_queues_an_advisory_verb(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_IN", "on")
+    d, queued = _driver()
+    voice = SimpleNamespace(active=True)
+    w = server._build_barge(d, voice, lambda: 1.0)
+    assert isinstance(w, BargeWatcher) and w.mode == ON
+    assert w.session_live() is True
+    d.end_requested_at = 12.0
+    assert w.session_live() is False          # the goodbye and summary are never cut
+    d.end_requested_at = None
+    d.tracker.active = False
+    assert w.session_live() is False          # an add-on mode
+    assert w.robot_speaking() is True
+    w.send_stop()
+    assert queued == ["barge"]
+    w.drop_stop()
+    assert queued == []
+
+
+def test_the_session_shell_relays_the_verb_to_the_frame():
+    assert "d.cmd==='barge'" in pages.SESSION_HTML
+    assert "emoriCmd('barge')" in pages.SESSION_HTML
+    assert barge_in.BARGE_CMD == "barge"

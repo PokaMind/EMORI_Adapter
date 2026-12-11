@@ -1165,6 +1165,29 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
+### `EMORI_BARGE_IN`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
+
+```text
+Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
+near-end speech flag and beam speech energy (after its echo canceller, from all four
+microphones) are read about 18 times a second while the robot's voice plays. DUCK_READS reads
+in a row that hear speech from within SECTOR_DEG of straight ahead, with a face seen in the last
+FACE_S seconds, turn the voice down to DUCK_VOLUME (wpctl, on the voice-delay loopback's
+playback stream DUCK_NODE). Speech that goes on STOP_SPAN_S from its start, with no gap over
+GAP_S, queues the verb `barge`: the /session shell relays it to the Pokamind frame, which stops
+the reply and opens the learner's turn when the robot's kiosk tuning includes barge_v1. A
+shorter burst ("mm-hmm") only dips the voice for a moment. The voice comes back up when it
+stops, or after STOP_GRACE_S if the frame did nothing. Never during the spoken goodbye and
+summary or an add-on mode. If over 30% of the chip reads taken while the robot speaks hear
+speech (judged once 10 s have been read; measured on robot 1: 2-3%), barge-in stays off for
+the rest of that session. off (default), observe (decide and log "would duck /
+would stop", touch nothing) or on. Needs the voice link. A duck a crashed run left behind is
+undone at the next start in every mode. `/api/status` reports it under `barge_in`. Takes a
+restart. Defaults: 2 reads, 0.6 s, 0.33 s, 0.6, 1e5, 60 deg, 8 s, 3 s, emori_voice.output.
+```
+
+Shipped in `.env.example` as `#EMORI_BARGE_IN=off` (the tuning values commented out with their defaults).
+
 ### `EMORI_MIC_SESSION_VOL`, `EMORI_MIC_IDLE_VOL`
 
 ```text

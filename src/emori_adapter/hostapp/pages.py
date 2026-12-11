@@ -1280,6 +1280,9 @@ if(sso){
       if(d.cmd==='begin'){ status.textContent='head-tilt -> begin'; emoriCmd('wake'); }
       else if(d.cmd==='end'){ status.textContent='head-tilt -> end'; emoriCmd('end'); }
       else if(d.cmd==='reprompt'){ status.textContent='re-prompt'; emoriCmd('reprompt'); }
+      // EMORI_BARGE_IN: the person is talking over the robot. The frame stops the reply
+      // and listens only with Pokamind kiosk tuning barge_v1; any other frame ignores it.
+      else if(d.cmd==='barge'){ status.textContent='barge-in'; emoriCmd('barge'); }
       else if(d.cmd==='home'){ goHome('session ended -> kiosk'); }
     }catch(e){} }, 250);
 

@@ -941,6 +941,40 @@ def _netloc_without_userinfo(url: str) -> str:
     return f"{host}:{port}" if port else host
 
 
+def _build_barge(driver, voice_link, face_age):
+    """The barge-in watcher for ``EMORI_BARGE_IN`` (hostapp/barge_in.py), or None when off.
+
+    It listens only while a roleplay is live and not ending (an add-on mode, the spoken
+    goodbye and summary are never cut), and only to the voice the voice link hears. A
+    stop is queued as the advisory verb ``barge``: it never overwrites a pending
+    begin/end, and one the page never collected is dropped when the session ends.
+    """
+
+    from emori_adapter.hostapp.barge_in import BARGE_CMD, OFF, BargeWatcher, barge_mode
+
+    mode = barge_mode()
+    if mode == OFF:
+        return None
+    if voice_link is None:
+        log.warning("EMORI_BARGE_IN=%s needs the voice link (EMORI_VOICE_LINK): barge-in off",
+                    mode)
+        return None
+    only_barge = frozenset({BARGE_CMD})
+
+    def session_live() -> bool:
+        return bool(driver.tracker.active) and driver.end_requested_at is None
+
+    def send_stop() -> None:
+        if not driver.enqueue_cmd_if_empty(BARGE_CMD):
+            log.warning("[BARGE] stop not queued: another verb is waiting for the page")
+
+    return BargeWatcher(mode, session_live=session_live,
+                        robot_speaking=lambda: voice_link.active,
+                        send_stop=send_stop,
+                        drop_stop=lambda: driver.pop_cmd(only=only_barge),
+                        face_age=face_age)
+
+
 def _default_fiware_factory(info: SessionInfo):
     """Build the session's NGSI-LD writer -- or a null one when no broker exists.
 
@@ -1319,6 +1353,10 @@ def _build_app(overrides: dict | None = None):
         face_age=_face_age,
         robot_speaking=(voice_link.active if voice_link is not None else None))
     mic_profile.listener = lambda profile: mic_gate.set_active(profile == SESSION_PROFILE)
+    # Barge-in (hostapp/barge_in.py): the person talks over the robot during a roleplay,
+    # the voice dips at once and, if they keep talking, the page is told to stop the reply
+    # and listen. EMORI_BARGE_IN=off (the default) builds nothing that runs.
+    barge = ov["barge"] if "barge" in ov else _build_barge(driver, voice_link, _face_age)
     recorder = ov.get("recorder") or Recorder(enabled=os.environ.get("EMORI_RECORD", "1") != "0")
     if "on_session_end" in ov:
         on_session_end = ov["on_session_end"]
@@ -1684,6 +1722,14 @@ def _build_app(overrides: dict | None = None):
             # previous run (or a human debugging with wpctl) left the source at. to_thread: wpctl is
             # a subprocess with a 5 s timeout and this is the asyncio event loop.
             await asyncio.to_thread(mic_gate.start)
+            # Whatever EMORI_BARGE_IN says now: a voice an earlier run left ducked comes
+            # back up (WirePlumber would otherwise restore the dip for good).
+            if "barge" not in ov:
+                from emori_adapter.hostapp.barge_in import undo_leftover_duck
+
+                await asyncio.to_thread(undo_leftover_duck)
+            if barge is not None:
+                barge.start()
             await asyncio.to_thread(mic_profile.set_profile, IDLE_PROFILE)
             try:
                 await extension.start()
@@ -1754,7 +1800,7 @@ def _build_app(overrides: dict | None = None):
                 except Exception:  # noqa: BLE001 - continue bounded teardown
                     log.warning("pokamind scope sync did not stop cleanly")
             motion_trace.stop()
-            for ticker in (gesture_ticker, watchdog_ticker, idle, voice_link, mic_gate):
+            for ticker in (gesture_ticker, watchdog_ticker, idle, voice_link, mic_gate, barge):
                 stop = getattr(ticker, "stop", None)
                 if callable(stop):
                     stop()
@@ -2070,6 +2116,7 @@ def _build_app(overrides: dict | None = None):
                    # profile is actually applied (None = wpctl never took).
                    "mic_profile": mic_profile.profile,
                    "mic_gate": mic_gate.snapshot(),
+                   "barge_in": barge.status() if barge is not None else {"mode": "off"},
                    "tts": getattr(tts, "available", tts is not None),
                    "stt": getattr(stt, "available", stt is not None)})
         # The voice tap, so "is the motion actually locked to the voice on this robot"

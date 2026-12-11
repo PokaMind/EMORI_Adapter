@@ -1,0 +1,103 @@
+{
+ "about": "Chip readings (DOA_VALUE_RADIANS speech flag, AEC_SPENERGY_VALUES beams 0-1) logged on robot 1 on 2026-12-11 while it read a long passage (robot speech from 1.6 s to 153.6 s after the log's start, plus the run's offset) and a laptop in front of it played scripted interruptions (I) and backchannels (B). Event time on the log's clock = robot_t + 1.6 + offset. No audio is kept.",
+ "speech_window": [
+  1.6,
+  153.6
+ ],
+ "runs": {
+  "speaker75_a": {
+   "speaker_volume": 0.75,
+   "offset": 0.02
+  },
+  "speaker75_b": {
+   "speaker_volume": 0.75,
+   "offset": 0.06
+  },
+  "speaker100": {
+   "speaker_volume": 1.0,
+   "offset": 0.06
+  }
+ },
+ "events": [
+  {
+   "kind": "I",
+   "robot_t": 53.7,
+   "dur": 1.8
+  },
+  {
+   "kind": "B",
+   "robot_t": 58.9,
+   "dur": 0.63
+  },
+  {
+   "kind": "I",
+   "robot_t": 64.1,
+   "dur": 1.74
+  },
+  {
+   "kind": "I",
+   "robot_t": 69.3,
+   "dur": 1.78
+  },
+  {
+   "kind": "B",
+   "robot_t": 75.3,
+   "dur": 0.47
+  },
+  {
+   "kind": "I",
+   "robot_t": 80.5,
+   "dur": 1.93
+  },
+  {
+   "kind": "I",
+   "robot_t": 85.7,
+   "dur": 3.14
+  },
+  {
+   "kind": "B",
+   "robot_t": 93.9,
+   "dur": 0.45
+  },
+  {
+   "kind": "I",
+   "robot_t": 99.1,
+   "dur": 2.09
+  },
+  {
+   "kind": "I",
+   "robot_t": 104.3,
+   "dur": 1.03
+  },
+  {
+   "kind": "B",
+   "robot_t": 112.3,
+   "dur": 0.48
+  },
+  {
+   "kind": "I",
+   "robot_t": 117.5,
+   "dur": 1.74
+  },
+  {
+   "kind": "B",
+   "robot_t": 122.7,
+   "dur": 0.49
+  },
+  {
+   "kind": "I",
+   "robot_t": 129.8,
+   "dur": 1.8
+  },
+  {
+   "kind": "B",
+   "robot_t": 135.0,
+   "dur": 0.45
+  },
+  {
+   "kind": "I",
+   "robot_t": 140.2,
+   "dur": 1.53
+  }
+ ]
+}
