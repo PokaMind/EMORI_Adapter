@@ -597,9 +597,10 @@ With it:
   - On "received" the robot says its acknowledgement and a pre-rendered "one moment"
     line ("Give me a moment while I look back over how it went." / "Dona'm un moment,
     que repasso com ha anat.") instead of the fixed summary; the farewell plays as before.
-  - Pokamind condenses its written analysis of the session into two or three spoken
-    sentences (one thing that went well, one thing to try next time, a short thanks;
-    nothing camera-derived, no numbers) and the frame voices them in the robot's fixed
+  - Pokamind condenses its written analysis of the session into two short spoken
+    sentences, 22 words at most (the one thing that went best and the one thing to do
+    next time; no greeting or thanks, nothing camera-derived, no numbers: "brief and
+    quick but useful", owner 2026-12-13) and the frame voices them in the robot's fixed
     coaching voice (Gemini "Kore", never a character's), then sends the clips with its
     completion as `feedback_audio`. The page takes them off the message before relaying
     it (audio never reaches /api/cycle) and plays them after the "one moment" line.
@@ -608,8 +609,9 @@ With it:
   - Counter end_received_feedback; the "end received" log line carries feedback=0|1.
 0 = the frame's `fb` is ignored: the fixed summary is said at "received" and the clips
 are not played (the completion answer says feedback: false).
-Measured 2026-12-13: the spoken version takes 0.5-0.9 s, each voiced sentence 3.5-6.6 s
-(voiced in parallel); Pokamind's end chain itself is about 12 s. Fresh Piper on the
+Measured 2026-12-13: the spoken version takes about 0.6 s, both sentences are voiced in
+parallel in 3.3-4.2 s and last 7-8 s together (padding trimmed); Pokamind's end chain
+itself is about 12 s, so the feedback starts about 16 s after the end. Fresh Piper on the
 CM4 takes 8-11 s per sentence, which is why the frame voices it, not the robot.
 ```
 
