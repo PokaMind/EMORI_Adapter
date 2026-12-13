@@ -836,9 +836,10 @@ def test_off_starts_no_thread():
     w.stop()
 
 
-@pytest.mark.parametrize("raw,expected", [("", OFF), ("off", OFF), ("on", ON), (" ON ", ON),
-                                          ("observe", OBSERVE), ("yes", OFF), ("1", OFF)])
-def test_anything_unrecognised_reads_as_off(monkeypatch, raw, expected):
+@pytest.mark.parametrize("raw,expected", [("", ON), ("off", OFF), (" Off ", OFF), ("0", OFF),
+                                          ("false", OFF), ("no", OFF), ("on", ON), (" ON ", ON),
+                                          ("observe", OBSERVE), ("yes", ON), ("1", ON)])
+def test_barge_in_is_on_unless_turned_off(monkeypatch, raw, expected):
     monkeypatch.setenv("EMORI_BARGE_IN", raw)
     assert barge_mode() == expected
 
@@ -864,7 +865,7 @@ def _driver():
 
 
 def test_the_hub_builds_nothing_when_off(monkeypatch):
-    monkeypatch.delenv("EMORI_BARGE_IN", raising=False)
+    monkeypatch.setenv("EMORI_BARGE_IN", "off")
     d, _ = _driver()
     assert server._build_barge(d, SimpleNamespace(active=False), lambda: None) is None
 

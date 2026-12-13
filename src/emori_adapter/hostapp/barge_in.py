@@ -125,11 +125,21 @@ RELEASE = "release"
 STOP = "stop"
 
 
+_BARGE_OFF_VALUES = frozenset({OFF, "0", "false", "no"})
+
+
 def barge_mode() -> str:
-    """``EMORI_BARGE_IN``; anything unrecognised reads as off."""
+    """``EMORI_BARGE_IN``: on unless turned off (off, 0, false or no), or observe.
+
+    On by default since 2026-12-13: the owner made robot 1's settings every robot's, barge-in
+    included once it was proven there. Everything below still fails safe on a robot without
+    the mic chip or the voice link.
+    """
 
     raw = (os.environ.get("EMORI_BARGE_IN", "") or "").strip().lower()
-    return raw if raw in (OBSERVE, ON) else OFF
+    if raw in _BARGE_OFF_VALUES:
+        return OFF
+    return OBSERVE if raw == OBSERVE else ON
 
 
 def _env_float(name: str, default: float, low: float, high: float) -> float:

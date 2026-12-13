@@ -1221,8 +1221,10 @@ face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving (energies
 angles in degrees with 90 ahead, moving 1 under the self-motion guard, t from the first speech
 read; a few reads before the dip included).
 Numbers only, never audio.
-off (default), observe (decide and log "would duck / would stop", touch nothing, volume
-unchanged) or on. Needs the voice link. At hub stop the voice goes back to full volume, and a
+on (the default since 2026-12-13, when the owner made robot 1's settings every robot's, barge-in
+included once it was proven there), observe (decide and log "would duck / would stop", touch
+nothing, volume unchanged) or off (also 0, false or no). Needs the voice link; without it, or
+without the mic chip, there is no barge-in. At hub stop the voice goes back to full volume, and a
 duck a crashed run left behind is undone at the next start in every mode. `/api/status`
 reports it under `barge_in` (with `face_blocked`). Takes a restart. Defaults: front, 3e5, 1e4,
 30 deg, voice within 12 deg (EMORI_BARGE_DOA_DEG: the chip's overall direction, which held
@@ -1230,7 +1232,7 @@ the learner at 88-90 while a phone beside them read 102-126), 3 s, 1 (required),
 0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
 ```
 
-Shipped in `.env.example` as `#EMORI_BARGE_IN=off` (the tuning values commented out with their defaults).
+Shipped in `.env.example` as `#EMORI_BARGE_IN=on` (commented out: the code default applies; the tuning values commented out with their defaults).
 
 ### `EMORI_MIC_SESSION_VOL`, `EMORI_MIC_IDLE_VOL`
 
