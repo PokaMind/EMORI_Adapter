@@ -158,8 +158,10 @@ def test_pending_cmd_endpoint_drains(monkeypatch):
     assert c.get("/api/pending-cmd").json() == {"cmd": None, "tt_rev": 0}
 
 
-def test_gesture_ticker_emits_direction_when_idle_and_end_when_training():
+def test_gesture_ticker_emits_direction_when_idle_and_end_when_training(monkeypatch):
     """Idle head movement emits a direction; training retains only binary end."""
+    # The first push-back detector; the strict one (on by default) is test_back_push_v2.
+    monkeypatch.setenv("EMORI_GESTURE_BACK_V2", "0")
     from emori_adapter.hostapp.gestures import GestureDirection
     from emori_adapter.hostapp.driver import GestureTicker, LiveDriver, SessionInfo
     from emori_adapter.robot.client import DryRunRobotClient

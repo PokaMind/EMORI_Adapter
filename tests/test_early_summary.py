@@ -37,17 +37,19 @@ _STYLES = (*COMM_STYLES, None, "", "not-a-style", "still", "withdrawing")
 
 @pytest.fixture(autouse=True)
 def _flag_unset(monkeypatch):
-    """Each test starts from the shipped default (off); the ones that need it on say so."""
+    """Each test starts with the flag OFF (it is on by default since 2026-12-13); the ones
+    that need it on say so."""
 
-    monkeypatch.delenv("EMORI_EARLY_SUMMARY", raising=False)
+    monkeypatch.setenv("EMORI_EARLY_SUMMARY", "0")
 
 
 # --- the flag ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("raw,on", [(None, False), ("", False), ("0", False),
-                                    ("true", False), ("1", True), (" 1 ", True)])
-def test_the_flag_is_off_unless_it_is_exactly_one(monkeypatch, raw, on):
+@pytest.mark.parametrize("raw,on", [(None, True), ("", True), ("1", True), (" 1 ", True),
+                                    ("true", True), ("0", False), ("false", False),
+                                    ("no", False), ("OFF", False)])
+def test_the_flag_is_on_unless_it_is_turned_off(monkeypatch, raw, on):
     if raw is None:
         monkeypatch.delenv("EMORI_EARLY_SUMMARY", raising=False)
     else:
@@ -207,7 +209,7 @@ def test_the_warm_up_renders_the_ending_only_with_the_flag(monkeypatch):
     from emori_adapter.hostapp.voice_topics import VoiceMenu
 
     monkeypatch.setattr(server, "_load_menu", lambda lang: VoiceMenu.default_menu())
-    monkeypatch.delenv("EMORI_EARLY_SUMMARY", raising=False)
+    monkeypatch.setenv("EMORI_EARLY_SUMMARY", "0")
     off = {lang: speech_api.menu_lines(lang) for lang in _LANGS}
     monkeypatch.setenv("EMORI_EARLY_SUMMARY", "1")
     on = {lang: speech_api.menu_lines(lang) for lang in _LANGS}

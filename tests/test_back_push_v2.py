@@ -124,9 +124,10 @@ def test_bad_knob_values_clamp_so_the_robot_cannot_set_itself_off():
 
 
 @pytest.mark.parametrize("raw,expected", [
-    (None, False), ("", False), ("0", False), ("1", True), (" 1 ", True), ("true", False),
+    (None, True), ("", True), ("1", True), (" 1 ", True), ("true", True),
+    ("0", False), (" 0 ", False), ("false", False), ("No", False), ("off", False),
 ])
-def test_the_flag_is_off_unless_it_is_1(monkeypatch, raw, expected):
+def test_the_flag_is_on_unless_it_is_turned_off(monkeypatch, raw, expected):
     if raw is None:
         monkeypatch.delenv("EMORI_GESTURE_BACK_V2", raising=False)
     else:
@@ -454,7 +455,7 @@ def test_an_end_already_in_flight_is_the_answer_and_keeps_its_label(monkeypatch)
 
 
 def test_with_the_flag_off_an_end_in_flight_still_queues_another(monkeypatch):
-    monkeypatch.delenv("EMORI_GESTURE_BACK_V2", raising=False)
+    monkeypatch.setenv("EMORI_GESTURE_BACK_V2", "0")
     driver = _live()
     driver._turn_armed_seen = True
     driver.end_requested_at = 5.0
@@ -474,7 +475,7 @@ def test_before_the_frame_is_alive_the_end_is_held_not_lost(monkeypatch):
 
 
 def test_with_the_flag_off_a_frame_that_never_came_up_gets_the_end_at_once(monkeypatch):
-    monkeypatch.delenv("EMORI_GESTURE_BACK_V2", raising=False)
+    monkeypatch.setenv("EMORI_GESTURE_BACK_V2", "0")
     driver = _live()
     driver.request_gesture_end()
     assert driver._pending_cmd == "end"

@@ -380,6 +380,28 @@ if [ "$HW_PROFILE" = reachy-mini-wireless ]; then
     fi
   done
 fi
+# Robot 1's settings became every robot's on 2026-12-13 (the owner's call). A .env written
+# from the template before then holds the old shipped values as explicit lines, which
+# outrank the new code defaults, so a redeploy alone would leave the robot on them. Exactly
+# those old values are rewritten to the new ones, judged on the last assignment as dotenv
+# reads it; any other value is an operator's and stays, and so does one saved on the admin
+# page (secrets/admin.env outranks .env).
+for SHIPPED in EMORI_TURN_FIRST_REPROMPT_S=20:12 EMORI_TURN_REPROMPT_EVERY_S=15:10 \
+    EMORI_TURN_CEILING_S=35:30 EMORI_TURN_FIRST_CEILING_S=50:30 \
+    EMORI_TURN_PRESENT_SILENCE_S=45:30 EMORI_TURN_PRESENT_QUIET_S=10:30 \
+    EMORI_REPROMPT_SPOKEN=0:1 EMORI_EARLY_SUMMARY=0:1; do
+  SHIPPED_KEY="${SHIPPED%%=*}"
+  SHIPPED_PAIR="${SHIPPED#*=}"
+  SHIPPED_OLD="${SHIPPED_PAIR%%:*}"
+  SHIPPED_NEW="${SHIPPED_PAIR#*:}"
+  admin_env_has "$SHIPPED_KEY" && continue
+  SHIPPED_NOW="$(grep -E "^${SHIPPED_KEY}=" .env 2>/dev/null | tail -n1 | cut -d= -f2- \
+    | tr -d "\r\"' " || true)"
+  if [ "$SHIPPED_NOW" = "$SHIPPED_OLD" ]; then
+    env_set "$SHIPPED_KEY" "$SHIPPED_NEW"
+    echo "  ${SHIPPED_KEY}: ${SHIPPED_OLD} -> ${SHIPPED_NEW} (the old shipped value; robot 1's is every robot's now)"
+  fi
+done
 # The ROS skill intake's key, generated whether or not the lane is on: inert while it is
 # off (EMORI_SKILL_API=0), and turning it on later then needs nothing pasted. Never shown.
 # EMORI_ROS_ID_SALT is deliberately NOT generated: unset, the ROS lane's pseudonyms use

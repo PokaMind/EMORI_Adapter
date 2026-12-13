@@ -147,7 +147,8 @@ def test_a_late_completion_is_salvaged_once_then_ignored(recorded):
 def test_reprompt_gestures_then_force_ends(recorded):
     run = run_of(recorded, "reprompt_motion")
     assert verbs(run) == ["end"]
-    assert "watchdog: re-prompt" in reasons(run)
+    # "(quiet)" with EMORI_HOLD_MOTION_WHILE_LISTENING, on by default since 2026-12-13.
+    assert any(reason.startswith("watchdog: re-prompt") for reason in reasons(run))
     assert endings(run) == [("completed", "watchdog_force_ends")]
 
 
@@ -155,13 +156,16 @@ def test_spoken_reprompt_asks_the_frame_first(recorded):
     run = run_of(recorded, "reprompt_spoken")
     assert verbs(run) == ["reprompt", "end"]
     assert statuses(run, "/api/emori-debug") == [200]
-    assert "watchdog: re-prompt" in reasons(run)
+    assert any(reason.startswith("watchdog: re-prompt") for reason in reasons(run))
 
 
 def test_idle_ticks_and_listening_stays_still(recorded):
     run = run_of(recorded, "idle_and_listening")
     idle = split_plan(steps_from_calls(run.records("client"))).idle
-    assert len(idle) >= 2 and {step.reason for step in idle} == {"idle: stay alive"}
+    # "session starting" is EMORI_START_ATTENTIVE_IDLE's, on by default since 2026-12-13.
+    idle_reasons = {step.reason for step in idle}
+    assert len(idle) >= 2 and "idle: stay alive" in idle_reasons
+    assert idle_reasons <= {"idle: stay alive", "idle: session starting"}
     assert C.samples_for("idle_interval_s", run, {}, use_arbiter=False)[""]
     assert len(C._marks(run, "listening_start")) == 1
     assert C.check_listening_still(run) == []

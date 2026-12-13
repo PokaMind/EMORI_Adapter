@@ -40,10 +40,8 @@ class _Player:
 
 
 def _driver(monkeypatch, *, hold: bool) -> LiveDriver:
-    if hold:
-        monkeypatch.setenv("EMORI_HOLD_MOTION_WHILE_LISTENING", "1")
-    else:
-        monkeypatch.delenv("EMORI_HOLD_MOTION_WHILE_LISTENING", raising=False)
+    # On by default since 2026-12-13: "off" is said out loud.
+    monkeypatch.setenv("EMORI_HOLD_MOTION_WHILE_LISTENING", "1" if hold else "0")
     return LiveDriver(DryRunRobotClient(), player=_Player(), fiware_factory=None)
 
 
@@ -94,9 +92,10 @@ def traced(monkeypatch):
 
 # --- the flag ---------------------------------------------------------------------
 
-@pytest.mark.parametrize("raw, on", [(None, False), ("", False), ("0", False),
-                                     ("1", True), (" 1 ", True), ("true", False)])
-def test_the_flag_is_on_only_for_1(monkeypatch, raw, on):
+@pytest.mark.parametrize("raw, on", [(None, True), ("", True), ("1", True), (" 1 ", True),
+                                     ("true", True), ("0", False), ("false", False),
+                                     ("no", False), ("off", False)])
+def test_the_flag_is_on_unless_it_is_turned_off(monkeypatch, raw, on):
     if raw is None:
         monkeypatch.delenv("EMORI_HOLD_MOTION_WHILE_LISTENING", raising=False)
     else:
@@ -106,7 +105,7 @@ def test_the_flag_is_on_only_for_1(monkeypatch, raw, on):
 
 def test_the_flag_is_read_once_at_construction(monkeypatch):
     driver = _driver(monkeypatch, hold=True)
-    monkeypatch.delenv("EMORI_HOLD_MOTION_WHILE_LISTENING")
+    monkeypatch.setenv("EMORI_HOLD_MOTION_WHILE_LISTENING", "0")
     assert driver.hold_motion_while_listening is True
     assert _driver(monkeypatch, hold=False).hold_motion_while_listening is False
 

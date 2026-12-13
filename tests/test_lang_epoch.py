@@ -20,10 +20,8 @@ from tests.test_runtime_language import _app
 
 
 def _on(monkeypatch, tmp_path, *, lang: str = "ca", on: bool = True):
-    if on:
-        monkeypatch.setenv("EMORI_LANG_EPOCH", "1")
-    else:
-        monkeypatch.delenv("EMORI_LANG_EPOCH", raising=False)
+    # On by default since 2026-12-13: "off" is said out loud.
+    monkeypatch.setenv("EMORI_LANG_EPOCH", "1" if on else "0")
     app = _app(monkeypatch, tmp_path, lang=lang, spoken=[])
     return app, TestClient(app)
 
@@ -92,7 +90,7 @@ def test_the_session_page_still_drains_a_language_reload(monkeypatch, tmp_path):
     assert client.get("/api/pending-cmd").json()["cmd"] == server.PAGE_RELOAD_CMD
 
 
-def test_off_by_default_the_verb_and_the_poll_are_what_they_were(monkeypatch, tmp_path):
+def test_turned_off_the_verb_and_the_poll_are_what_they_were(monkeypatch, tmp_path):
     app, client = _on(monkeypatch, tmp_path, lang="ca", on=False)
     _switch(app, "en")
     with app.state.driver._lock:                 # noqa: SLF001 - what the switch queued

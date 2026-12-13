@@ -271,6 +271,18 @@ def push_turn_gesture_mode() -> bool:
     return os.environ.get("EMORI_GESTURE_MODE", "back_drive").strip().lower() == "push_turn"
 
 
+_FLAG_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def flag_on_by_default(name: str) -> bool:
+    """A flag that is ON unless it is set to 0, false, no or off.
+
+    Robot 1's settings, made every robot's on 2026-12-13 (docs/configuration.md).
+    """
+
+    return (os.environ.get(name, "") or "").strip().lower() not in _FLAG_OFF_VALUES
+
+
 def gesture_back_v2() -> bool:
     """``EMORI_GESTURE_BACK_V2=1``: the strict push back, and the gesture-end safety around it.
 
@@ -287,7 +299,8 @@ def gesture_back_v2() -> bool:
     The push back itself still needs ``EMORI_GESTURE_BACK_EXIT`` on.
     """
 
-    return (os.environ.get("EMORI_GESTURE_BACK_V2", "0") or "").strip() == "1"
+    # On by default since 2026-12-13 (robot 1's setting, made every robot's); 0 turns it off.
+    return flag_on_by_default("EMORI_GESTURE_BACK_V2")
 
 
 def hold_motion_while_listening() -> bool:
@@ -299,7 +312,8 @@ def hold_motion_while_listening() -> bool:
     which only governs the idle ticker, so a robot that sets that one does not change.
     """
 
-    return (os.environ.get("EMORI_HOLD_MOTION_WHILE_LISTENING", "0") or "").strip() == "1"
+    # On by default since 2026-12-13 (robot 1's setting, made every robot's); 0 turns it off.
+    return flag_on_by_default("EMORI_HOLD_MOTION_WHILE_LISTENING")
 
 
 # The watchdog states in which the learner's mic is live: the turn is armed or open, or the
@@ -1142,7 +1156,8 @@ def early_summary_enabled() -> bool:
     stored text above, spoken only after Pokamind's completion. See docs/configuration.md.
     """
 
-    return (os.environ.get("EMORI_EARLY_SUMMARY", "") or "").strip() == "1"
+    # On by default since 2026-12-13 (robot 1's setting, made every robot's); 0 turns it off.
+    return flag_on_by_default("EMORI_EARLY_SUMMARY")
 
 
 # What the robot SAYS at the end with EMORI_EARLY_SUMMARY=1: three sentences, each one a
@@ -1766,17 +1781,17 @@ class LiveDriver:
         # decides whether a quiet/noisy turn may end at all. See hostapp/watchdog.py.
         self.watchdog = ConversationWatchdog(
             reprompt_after_s=_f("EMORI_TURN_REPROMPT_S", 12.0),
-            open_ceiling_s=_f("EMORI_TURN_CEILING_S", 35.0),
+            open_ceiling_s=_f("EMORI_TURN_CEILING_S", 30.0),
             abs_ceiling_s=_f("EMORI_TURN_ABS_CEILING_S", 90.0),
             reject_extensions=int(_f("EMORI_TURN_REJECT_EXTENSIONS", 3)),
-            first_reprompt_s=_f("EMORI_TURN_FIRST_REPROMPT_S", 20.0),
-            first_ceiling_s=_f("EMORI_TURN_FIRST_CEILING_S", 50.0),
+            first_reprompt_s=_f("EMORI_TURN_FIRST_REPROMPT_S", 12.0),
+            first_ceiling_s=_f("EMORI_TURN_FIRST_CEILING_S", 30.0),
             max_reprompts=int(_f("EMORI_TURN_MAX_REPROMPTS", 2)),
             max_reprompts_per_turn=int(_f("EMORI_TURN_MAX_REPROMPTS_PER_TURN", 3)),
-            reprompt_every_s=_f("EMORI_TURN_REPROMPT_EVERY_S", 15.0),
+            reprompt_every_s=_f("EMORI_TURN_REPROMPT_EVERY_S", 10.0),
             present_ceiling_s=_f("EMORI_TURN_PRESENT_CEILING_S", 180.0),
-            present_silence_s=_f("EMORI_TURN_PRESENT_SILENCE_S", 45.0),
-            present_quiet_s=_f("EMORI_TURN_PRESENT_QUIET_S", 10.0),
+            present_silence_s=_f("EMORI_TURN_PRESENT_SILENCE_S", 30.0),
+            present_quiet_s=_f("EMORI_TURN_PRESENT_QUIET_S", 30.0),
             self_noise_s=_f("EMORI_TURN_SELF_NOISE_S", 3.0),
             armed_ceiling_s=_f("EMORI_TURN_ARMED_CEILING_S", 90.0),
         )
@@ -3420,10 +3435,10 @@ class WatchdogTicker:
         self.face_window_s = float(os.environ.get("EMORI_TURN_FACE_WINDOW_S", "8"))
         # Also ask the Pokamind iframe to SPEAK the re-prompt in the session's own
         # voice (emori_cmd:reprompt; the iframe hard-mutes its mic while it speaks).
-        # Off by default: an app version that does not understand it ignores unknown
-        # commands, so turning it on early is a no-op, not a fault.
+        # On by default since 2026-12-13 (robot 1's setting, made every robot's); 0 turns
+        # it off. An app version that does not understand it ignores unknown commands.
         self.spoken_reprompt = (spoken_reprompt if spoken_reprompt is not None
-                                else os.environ.get("EMORI_REPROMPT_SPOKEN", "0") == "1")
+                                else flag_on_by_default("EMORI_REPROMPT_SPOKEN"))
         # On the spoken path the gesture waits for the iframe's 'reprompt-start' (its
         # mic is muted by then: servo noise measured as loud as a learner at 80 cm must
         # not land on an open mic) -- or this long, for a bundle that ignored the verb.

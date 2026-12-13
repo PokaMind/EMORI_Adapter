@@ -374,11 +374,11 @@ Its nods, lean-ins and antenna wiggles were reaching the open mic as speech the 
 never gave. Only the engine's own neutral gaze gets through, slowed and head-only; the
 camera cycle still runs (translation, metrics, presence). The "your turn" cue and the
 watchdog's re-prompt become slow, head-only leans, so no antenna snaps on an open mic.
-Separate from EMORI_LISTEN_STILL, which holds the idle breath. 0 (the default) = every
-lane as before. Read at start-up.
+Separate from EMORI_LISTEN_STILL, which holds the idle breath. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off.
+0 = every lane as before. Read at start-up.
 ```
 
-Shipped in `.env.example` as `#EMORI_HOLD_MOTION_WHILE_LISTENING=0` (commented out: the code default applies).
+Shipped in `.env.example` as `#EMORI_HOLD_MOTION_WHILE_LISTENING=1` (commented out: the code default applies).
 
 ### `EMORI_START_ATTENTIVE_IDLE`
 
@@ -390,10 +390,10 @@ Measured on a robot: 7-10 s of dead air between the end of the covering line and
 roleplay word, with look_around as the only motion, which read as a robot that had lost
 interest. Once the AI has spoken, and between sessions, the idle tick is unchanged; a turn
 that is armed or open still follows EMORI_LISTEN_STILL. Nothing about the covering line
-changes. Default 0 (off). Takes a restart.
+changes. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off. 0 = the old scan. Takes a restart.
 ```
 
-Shipped in `.env.example` as `#EMORI_START_ATTENTIVE_IDLE=0` (commented out: the code default applies).
+Shipped in `.env.example` as `#EMORI_START_ATTENTIVE_IDLE=1` (commented out: the code default applies).
 
 ### `EMORI_MENU_GRAMMAR`
 
@@ -498,7 +498,11 @@ The walk-away (EMORI_WALKAWAY_S) stands down while a turn is open; it still owns
 rest of the session (armed-but-never-listening, the AI's own turn, a wedged frame).
 ```
 
-Shipped in `.env.example` as `EMORI_TURN_REPROMPT_S=12`, `EMORI_TURN_FIRST_REPROMPT_S=20`, `EMORI_TURN_REPROMPT_EVERY_S=15`, `EMORI_TURN_MAX_REPROMPTS=2`, `EMORI_TURN_MAX_REPROMPTS_PER_TURN=3`, `EMORI_TURN_CEILING_S=35`, `EMORI_TURN_FIRST_CEILING_S=50`, `EMORI_TURN_ABS_CEILING_S=90`, `EMORI_TURN_PRESENT_CEILING_S=180`, `EMORI_TURN_PRESENT_SILENCE_S=45`, `EMORI_TURN_PRESENT_QUIET_S=10`.
+Shipped in `.env.example` as `EMORI_TURN_REPROMPT_S=12`, `EMORI_TURN_FIRST_REPROMPT_S=12`, `EMORI_TURN_REPROMPT_EVERY_S=10`, `EMORI_TURN_MAX_REPROMPTS=2`, `EMORI_TURN_MAX_REPROMPTS_PER_TURN=3`, `EMORI_TURN_CEILING_S=30`, `EMORI_TURN_FIRST_CEILING_S=30`, `EMORI_TURN_ABS_CEILING_S=90`, `EMORI_TURN_PRESENT_CEILING_S=180`, `EMORI_TURN_PRESENT_SILENCE_S=30`, `EMORI_TURN_PRESENT_QUIET_S=30`.
+Robot 1's values, the defaults since 2026-12-13 (the code defaults match): a silent
+learner gets spoken check-ins at about 12 s and 22 s and the end at about 30 s. The
+installer rewrites the old shipped values (20, 15, 35, 50, 45, 10) on a robot's next
+deploy; any other value is an operator's and stays.
 
 ### `EMORI_TURN_ARMED_CEILING_S`, `EMORI_TURN_BODY_WINDOW_S`, `EMORI_TURN_FACE_WINDOW_S`, `EMORI_TURN_SELF_NOISE_S`, `EMORI_TURN_REJECT_EXTENSIONS`
 
@@ -513,10 +517,11 @@ Shipped in `.env.example` as `EMORI_TURN_ARMED_CEILING_S=90`, `EMORI_TURN_BODY_W
 
 ```text
 1 = the iframe also SPEAKS the re-prompt in the session voice (needs a Pokamind web app
-that supports the reprompt command; an older one ignores it).
+that supports the reprompt command; an older one ignores it). On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off.
+0 = gesture only. The installer rewrites the old shipped 0 on a robot's next deploy.
 ```
 
-Shipped in `.env.example` as `EMORI_REPROMPT_SPOKEN=0`, `EMORI_WALKAWAY_S=45`.
+Shipped in `.env.example` as `EMORI_REPROMPT_SPOKEN=1`, `EMORI_WALKAWAY_S=45`.
 
 ### `EMORI_END_GRACE_S`, `EMORI_END_GRACE_TALKED_S`
 
@@ -542,8 +547,9 @@ Shipped in `.env.example` as `EMORI_LATE_COMPLETION_S=300`.
 ### `EMORI_EARLY_SUMMARY`
 
 ```text
-1 = session endings are fast and always audible. DEFAULT 0 = every ending works exactly
-as before (the summary is spoken only after Pokamind's completion, synthesized then).
+1 = session endings are fast and always audible. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off. 0 = every ending
+works exactly as before (the summary is spoken only after Pokamind's completion,
+synthesized then). The installer rewrites the old shipped 0 on a robot's next deploy.
 With 1:
   - The spoken summary is three pre-rendered sentences: a fixed opener, one plain-word
     phrase for the measured communication style, and one tip. Nothing camera-derived is
@@ -571,13 +577,10 @@ With 1:
 The emailed and FIWARE summary text is unchanged.
 ```
 
-Shipped in `.env.example` as `EMORI_EARLY_SUMMARY=0`. For a silent learner (spoken
-check-ins at about 12 s and 22 s of silence, the end at about 30 s, then the goodbye and
-summary) a test robot can pair it with `EMORI_REPROMPT_SPOKEN=1`,
-`EMORI_TURN_REPROMPT_S=12`, `EMORI_TURN_FIRST_REPROMPT_S=12`,
-`EMORI_TURN_REPROMPT_EVERY_S=10`, `EMORI_TURN_MAX_REPROMPTS=2`, `EMORI_TURN_CEILING_S=30`,
-`EMORI_TURN_FIRST_CEILING_S=30`, `EMORI_TURN_PRESENT_SILENCE_S=30` and
-`EMORI_TURN_PRESENT_QUIET_S=30` (none of those defaults change).
+Shipped in `.env.example` as `EMORI_EARLY_SUMMARY=1`. Together with the spoken re-prompt
+and the turn timings above (all robot 1's, all the defaults), a silent learner gets
+spoken check-ins at about 12 s and 22 s of silence, the end at about 30 s, then the
+goodbye and summary.
 
 ### `EMORI_SESSION_START_MS`, `EMORI_SESSION_START_S`
 
@@ -1126,11 +1129,11 @@ zxing-cpp does on every upload -- only while it does: a hub without zxing-cpp or
 itself. Measured off the robot on 720p badge frames: about 15 ms
 per decode against about 65 ms for the default call, with the same reads; the on-robot
 gain is not measured yet. Re-run the runbook's G-QR6 idle-CPU check on a bench robot
-before relying on it. Default 0 (off): the pages and the decoder are exactly as before.
-Takes a restart.
+before relying on it. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off. 0 = the pages and the decoder exactly as
+before. Takes a restart.
 ```
 
-Shipped in `.env.example` as `#EMORI_QR_FAST=0` (commented out: the code default applies).
+Shipped in `.env.example` as `#EMORI_QR_FAST=1` (commented out: the code default applies).
 
 ### `EMORI_SCAN_ACK`
 
@@ -1145,11 +1148,11 @@ while an add-on mode owns the robot and never while the head is an input device
 badge (which keeps its own cue, EMORI_UNREGISTERED_BADGE_FEEDBACK) gets neither the chime
 nor the nod. The chime is the same for every
 badge and reveals nothing about who scanned. The page waits for a chime still playing
-before it navigates, at most 400 ms after the claim. Default 0 (off): neither route
-exists. Takes a restart.
+before it navigates, at most 400 ms after the claim. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off. 0 = neither
+route exists. Takes a restart.
 ```
 
-Shipped in `.env.example` as `#EMORI_SCAN_ACK=0` (commented out: the code default applies).
+Shipped in `.env.example` as `#EMORI_SCAN_ACK=1` (commented out: the code default applies).
 
 ### `EMORI_MIC_GATE`, `EMORI_MIC_GATE_HALF_WIDTH_DEG`, `EMORI_MIC_GATE_FACE_HOLD_S`, `EMORI_MIC_GATE_CLOSE_AFTER_S`, `EMORI_MIC_GATE_REOPEN_AFTER_S`
 
@@ -1361,12 +1364,12 @@ and everything that needs. Also with 1: a second push while an end is on its way
 nothing; a push before the page is up waits for the first turn; after the end the head
 comes back to the person; with EMORI_MOTION_TRACE=1 each session's trace carries the
 push sensing at 2 Hz. The head nudge that ends a session (EMORI_GESTURE_THRESHOLD_RAD)
-is unchanged. 0 (the default) = the detector above, unchanged. Ticks are 10 Hz; all are
+is unchanged. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off. 0 = the detector above, unchanged. Ticks are 10 Hz; all are
 read at start-up. The detector will not go below RISE_RAD 0.07, RISE_HOLD_TICKS 3,
 QUIET_TICKS 3 or SETTLE_TICKS 1.
 ```
 
-Shipped in `.env.example` as `#EMORI_GESTURE_BACK_V2=0`, `#EMORI_GESTURE_BACK_RISE_RAD=0.12`, `#EMORI_GESTURE_BACK_RISE_HOLD_TICKS=3`, `#EMORI_GESTURE_BACK_SETTLE_TICKS=5`, `#EMORI_GESTURE_BACK_QUIET_TICKS=5` (commented out: the code default applies).
+Shipped in `.env.example` as `#EMORI_GESTURE_BACK_V2=1`, `#EMORI_GESTURE_BACK_RISE_RAD=0.12`, `#EMORI_GESTURE_BACK_RISE_HOLD_TICKS=3`, `#EMORI_GESTURE_BACK_SETTLE_TICKS=5`, `#EMORI_GESTURE_BACK_QUIET_TICKS=5` (commented out: the code default applies).
 
 ### `EMORI_GESTURE_DEBUG`
 
@@ -1427,10 +1430,10 @@ a language reload only to a page whose language is not the kiosk's now; a stale 
 dropped. A reload for any other reason (a start asked for from outside, the ROS `reload`
 command) is served as before, and so is any reload while a start is waiting. The page
 also marks itself as navigating before it reloads, so a badge read in that instant is
-not started on a page that is going away. Default 0 (off). Takes a restart.
+not started on a page that is going away. On by default since 2026-12-13, when the owner made robot 1's settings every robot's; 0, false, no or off turns it off. 0 = off. Takes a restart.
 ```
 
-Shipped in `.env.example` as `#EMORI_LANG_EPOCH=0` (commented out: the code default applies).
+Shipped in `.env.example` as `#EMORI_LANG_EPOCH=1` (commented out: the code default applies).
 
 ### `EMORI_PLAY_TARGET`
 

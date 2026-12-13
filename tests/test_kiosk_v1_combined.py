@@ -43,7 +43,7 @@ def test_a_push_after_the_frame_acknowledged_its_own_end_sends_no_second_end(mon
 
 def test_without_v2_the_same_push_still_asks_for_the_end(monkeypatch):
     # The flag off, request_gesture_end is the one it has always been, early summary or not.
-    monkeypatch.delenv("EMORI_GESTURE_BACK_V2", raising=False)
+    monkeypatch.setenv("EMORI_GESTURE_BACK_V2", "0")
     d, _ = _driver(early=True)
     try:
         _utter(d)

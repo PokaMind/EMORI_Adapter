@@ -115,6 +115,8 @@ class _Driver:
 def _ticker(monkeypatch, driver, *, on_back=None, mode="push_turn", exit_on="1"):
     monkeypatch.setenv("EMORI_GESTURE_MODE", mode)
     monkeypatch.setenv("EMORI_GESTURE_BACK_EXIT", exit_on)
+    # This file pins the first detector; the strict one (on by default) is test_back_push_v2.
+    monkeypatch.setenv("EMORI_GESTURE_BACK_V2", "0")
     monkeypatch.delenv("EMORI_GESTURE_BEGIN", raising=False)
     monkeypatch.delenv("EMORI_GESTURE_RESIDUAL", raising=False)
     ticker = GestureTicker(driver)
@@ -303,7 +305,9 @@ def _live():
     return driver
 
 
-def test_a_frame_that_never_came_up_gets_the_grace_clock_at_once():
+def test_a_frame_that_never_came_up_gets_the_grace_clock_at_once(monkeypatch):
+    # The first detector's rule; with the strict one (the default) the end waits for the frame.
+    monkeypatch.setenv("EMORI_GESTURE_BACK_V2", "0")
     driver = _live()
     driver.request_gesture_end()
     assert driver._pending_cmd == "end"

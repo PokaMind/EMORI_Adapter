@@ -88,6 +88,7 @@ from emori_adapter.hostapp import lang_state as _lang_state
 from emori_adapter.hostapp import pokamind_scope
 from emori_adapter.hostapp.driver import (
     GestureTicker,
+    flag_on_by_default,
     IdleTicker,
     LiveDriver,
     Recorder,
@@ -1413,7 +1414,8 @@ def _build_app(overrides: dict | None = None):
                 gesture_ticker.head_reserved_for_sensing if gesture_ticker is not None else None
             ),
             still_while_listening=os.environ.get("EMORI_LISTEN_STILL", "1") != "0",
-            attentive_while_starting=os.environ.get("EMORI_START_ATTENTIVE_IDLE", "0") == "1",
+            # On by default since 2026-12-13 (robot 1's setting); 0 turns it off.
+            attentive_while_starting=flag_on_by_default("EMORI_START_ATTENTIVE_IDLE"),
         )
         if ov.get("idle", True) and idle_after > 0
         else None
@@ -1617,13 +1619,13 @@ def _build_app(overrides: dict | None = None):
         if "scan_greeting" in ov
         else os.environ.get("EMORI_SCAN_GREETING", "0") == "1"
     )
-    # Badge-page changes being proven on test robots, each off by default
-    # (docs/configuration.md). With all three off the badge pages, the qr-frame reply and
-    # the language reload are exactly what they were, and the two routes the scan
-    # acknowledgement adds do not exist.
-    qr_fast_on = os.environ.get("EMORI_QR_FAST", "0") == "1"
-    scan_ack_on = os.environ.get("EMORI_SCAN_ACK", "0") == "1"
-    lang_epoch_on = os.environ.get("EMORI_LANG_EPOCH", "0") == "1"
+    # Badge-page changes proven on robot 1, each ON by default since 2026-12-13, when the
+    # owner made robot 1's settings every robot's (docs/configuration.md); 0 turns one off.
+    # With all three at 0 the badge pages, the qr-frame reply and the language reload are
+    # exactly what they were, and the two routes the scan acknowledgement adds do not exist.
+    qr_fast_on = flag_on_by_default("EMORI_QR_FAST")
+    scan_ack_on = flag_on_by_default("EMORI_SCAN_ACK")
+    lang_epoch_on = flag_on_by_default("EMORI_LANG_EPOCH")
     scan_ack = _ScanAck()
 
     # Sessions minted via SSO but whose /session page hasn't loaded yet.

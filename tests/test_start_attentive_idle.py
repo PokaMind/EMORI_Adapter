@@ -137,6 +137,8 @@ def test_the_hostapp_wires_the_flag_into_its_idle_ticker(monkeypatch):
         monkeypatch.setattr(server, "IdleTicker", real)
         return captured
 
-    assert build(None)["attentive_while_starting"] is False
+    # On by default since 2026-12-13 (robot 1's setting); 0 turns it off.
+    assert build(None)["attentive_while_starting"] is True
+    assert build("0")["attentive_while_starting"] is False
     assert build("1")["attentive_while_starting"] is True
     assert os.environ.get("EMORI_START_ATTENTIVE_IDLE") == "1"

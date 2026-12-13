@@ -33,8 +33,10 @@ def _client(monkeypatch, **flags: str):
     from emori_adapter.hostapp import server
     from emori_adapter.robot.client import DryRunRobotClient
 
+    # Each is on by default since 2026-12-13; here every one starts OFF and a test turns on
+    # the ones it is about.
     for name in FLAGS:
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "0")
     for name, value in flags.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(server, "DEMO", True)

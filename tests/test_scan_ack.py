@@ -55,10 +55,8 @@ def _client(monkeypatch, player, *, on: bool):
 
     monkeypatch.setattr(server, "DEMO", True)
     monkeypatch.delenv("EMORI_SCAN_GREETING", raising=False)
-    if on:
-        monkeypatch.setenv("EMORI_SCAN_ACK", "1")
-    else:
-        monkeypatch.delenv("EMORI_SCAN_ACK", raising=False)
+    # On by default since 2026-12-13: "off" is said out loud.
+    monkeypatch.setenv("EMORI_SCAN_ACK", "1" if on else "0")
     app = server._build_app(  # noqa: SLF001 - the app factory used by every route test
         overrides={
             "robot_client": DryRunRobotClient(),
@@ -150,7 +148,7 @@ def test_no_nod_during_a_live_session(monkeypatch):
     assert player.submitted == []
 
 
-def test_off_by_default_there_is_no_ack_and_no_chime(monkeypatch):
+def test_turned_off_there_is_no_ack_and_no_chime(monkeypatch):
     player = _RecordingPlayer()
     with _client(monkeypatch, player, on=False) as client:
         assert _claim(client, "EMORI:anna-001") == 202

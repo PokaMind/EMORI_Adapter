@@ -26,8 +26,9 @@ def test_production_defaults_come_from_the_driver(monkeypatch):
               "EMORI_TURN_FIRST_CEILING_S", "EMORI_TURN_PRESENT_CEILING_S"):
         monkeypatch.delenv(k, raising=False)
     wd = LiveDriver(DryRunRobotClient(), fiware_factory=None).watchdog
-    assert (wd.reprompt_after_s, wd.open_ceiling_s, wd.abs_ceiling_s) == (12.0, 35.0, 90.0)
-    assert (wd.first_reprompt_s, wd.first_ceiling_s) == (20.0, 50.0)
+    # Robot 1's timings, every robot's defaults since 2026-12-13.
+    assert (wd.reprompt_after_s, wd.open_ceiling_s, wd.abs_ceiling_s) == (12.0, 30.0, 90.0)
+    assert (wd.first_reprompt_s, wd.first_ceiling_s) == (12.0, 30.0)
     assert wd.present_ceiling_s == 180.0 and wd.self_noise_s == 3.0
 
 
@@ -101,8 +102,9 @@ def test_reprompt_is_an_authored_gesture_and_never_displaces_an_end(monkeypatch)
     d.player.join()
 
 
-def test_reprompt_is_not_spoken_unless_enabled(monkeypatch):
-    monkeypatch.delenv("EMORI_REPROMPT_SPOKEN", raising=False)
+def test_reprompt_is_not_spoken_when_turned_off(monkeypatch):
+    # On by default since 2026-12-13; 0 keeps the reprompt to gestures.
+    monkeypatch.setenv("EMORI_REPROMPT_SPOKEN", "0")
     d = _driver()
     ticker = WatchdogTicker(d, tick_s=10.0)
     ticker._reprompt(time.monotonic(), False)
@@ -135,6 +137,9 @@ def test_force_end_is_counted_by_kind_and_still_asks_pokamind(monkeypatch):
 
 
 def test_a_session_that_talked_gets_the_long_grace(monkeypatch):
+    # The classic ending. EMORI_EARLY_SUMMARY (on by default) ends faster on purpose:
+    # test_early_summary.py.
+    monkeypatch.setenv("EMORI_EARLY_SUMMARY", "0")
     d = _driver()
     d.on_utterance({"text": "hello", "seq": 1})           # exchanged
     ticker = WatchdogTicker(d, tick_s=0.01, walkaway_s=0, end_grace_s=0.05,
