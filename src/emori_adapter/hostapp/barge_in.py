@@ -88,14 +88,20 @@ _DOA_RESID, _DOA_CMD = 20, 19
 _ENERGY_RESID, _ENERGY_CMD = 33, 80
 # Where each beam points (AEC_AZIMUTH_VALUES, radians, the direction's frame). The two
 # focused beams each lock onto a talker and can swap (robot 1: beam 0 moved from ahead to the
-# owner's side when they spoke from there), so each is judged at its own azimuth. All three
-# reads together take about 30 ms of the 55 ms tick, measured on robot 1.
+# owner's side when they spoke from there), so each is judged at its own azimuth. Read only
+# when a beam carries energy that could count (see read_all).
 _AZIMUTH_RESID, _AZIMUTH_CMD = 33, 75
 _STATUS_OK = 0
 _STATUS_RETRY = 64
-# The energy read is answered "ask again" 30 to 90 times (about 0.2 ms each) before the
-# value comes, measured on robot 1; the direction read is answered at once.
-_USB_RETRIES = 200
+# The energy read is answered "ask again" for 6-18 ms before the value comes, measured on
+# robot 1; the direction read is answered at once. The chip has ONE control endpoint for
+# these reads AND for the USB audio set-up the host does whenever a stream opens (interface
+# and sample-clock requests). Polled back to back (about 0.2 ms apart, three reads a tick at
+# 18 Hz) it was busy most of every tick: on 2026-12-13 a live roleplay's page re-opened the
+# mic at a turn and the chip's audio side died (usb_set_interface -71, "clock source not
+# valid", silence in and out) until the robot was reset. So each retry waits first.
+_USB_RETRIES = 40
+_USB_RETRY_PAUSE_S = 0.001
 _USB_DEADLINE_S = 0.04
 _USB_TIMEOUT_MS = 100
 
@@ -266,7 +272,11 @@ class ChipSpeech(ChipDirection):
     """The mic gate's chip connection, read the way Pollen's own control tool reads it: a
     status byte of 64 means "ask again", and the answer follows within a millisecond."""
 
-    def read_all(self) -> Optional[ChipReading]:
+    def read_all(self, azimuth_floor: float = 0.0) -> Optional[ChipReading]:
+        """One look at the chip. The beam azimuths are read only when a beam's energy is over
+        ``azimuth_floor`` (no beam under it can count), which spares the chip's control
+        endpoint a third polled read on almost every tick of the robot's speech."""
+
         try:
             doa = self._floats(_DOA_RESID, _DOA_CMD, 2)
         except Exception:  # noqa: BLE001 - a USB fault is "no evidence", never an error
@@ -284,11 +294,12 @@ class ChipSpeech(ChipDirection):
         energies = None
         if energy is not None and all(math.isfinite(v) for v in energy[:2]):
             energies = (energy[0], energy[1])
-        try:
-            azimuth = self._floats(_AZIMUTH_RESID, _AZIMUTH_CMD, 4)
-        except Exception:  # noqa: BLE001
-            log.debug("azimuth read failed", exc_info=True)
-            azimuth = None
+        azimuth = None
+        if energies is not None and max(energies) > azimuth_floor:
+            try:
+                azimuth = self._floats(_AZIMUTH_RESID, _AZIMUTH_CMD, 4)
+            except Exception:  # noqa: BLE001
+                log.debug("azimuth read failed", exc_info=True)
         azimuths = None
         if azimuth is not None and all(math.isfinite(v) for v in azimuth[:2]):
             azimuths = (azimuth[0], azimuth[1])
@@ -310,6 +321,7 @@ class ChipSpeech(ChipDirection):
             if raw and raw[0] == _STATUS_RETRY:
                 if time.monotonic() > deadline:
                     return None
+                time.sleep(_USB_RETRY_PAUSE_S)
                 continue
             if len(raw) < length or raw[0] != _STATUS_OK:
                 return None
@@ -762,7 +774,7 @@ class BargeWatcher:
             now - self._voice_seen_at) <= self.config.speaking_hold_s
         reading = None
         if speaking and not self.detector.disabled and self.detector.state != BargeDetector.STOPPED:
-            reading = self.chip.read_all()
+            reading = self._read_chip()
             self.counters.reads += 1
             if reading is None:
                 self.counters.failed_reads += 1
@@ -888,6 +900,15 @@ class BargeWatcher:
             self._restore()
         elif stage == "barge-cut":
             self.counters.cut_by_page += 1
+
+    def _read_chip(self) -> Optional[ChipReading]:
+        c = self.config
+        floor = (min(c.beam_flag_energy, c.beam_energy, c.motion_flag_energy)
+                 if c.gate == GATE_FRONT else float("inf"))
+        try:
+            return self.chip.read_all(azimuth_floor=floor)
+        except TypeError:       # a chip double without the parameter
+            return self.chip.read_all()
 
     def _motion_age(self) -> Optional[float]:
         try:

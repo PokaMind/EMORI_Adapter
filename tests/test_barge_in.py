@@ -546,6 +546,66 @@ def test_nothing_left_behind_costs_nothing(tmp_path):
 
 # --- the watcher -------------------------------------------------------------------------
 
+def test_the_beam_azimuths_are_read_only_when_a_beam_could_count(monkeypatch):
+    # The chip's one control endpoint also carries the host's USB audio set-up: a third
+    # polled read on every tick starved it and killed the robot's audio (2026-12-13).
+    chip = barge_in.ChipSpeech.__new__(barge_in.ChipSpeech)
+    calls = []
+
+    def floats(resid, cmd, count):
+        calls.append(cmd)
+        if cmd == barge_in._DOA_CMD:
+            return (FRONT, 1.0)
+        if cmd == barge_in._ENERGY_CMD:
+            return energy
+        return (FRONT, FRONT, FRONT, FRONT)
+
+    monkeypatch.setattr(chip, "_floats", floats, raising=False)
+    energy = (0.0, 5.0e3, 0.0, 0.0)
+    r = chip.read_all(azimuth_floor=1.0e4)
+    assert barge_in._AZIMUTH_CMD not in calls and r.azimuths is None
+    calls.clear()
+    energy = (2.0e4, 0.0, 0.0, 0.0)
+    r = chip.read_all(azimuth_floor=1.0e4)
+    assert barge_in._AZIMUTH_CMD in calls and r.azimuths == (FRONT, FRONT)
+
+
+def test_each_retry_waits_so_the_chip_is_not_polled_back_to_back(monkeypatch):
+    chip = barge_in.ChipSpeech.__new__(barge_in.ChipSpeech)
+    answers = iter([bytes([barge_in._STATUS_RETRY])] * 3 + [bytes([0]) + b"\x00" * 8])
+
+    class _Dev:
+        def ctrl_transfer(self, *a):
+            return next(answers)
+
+    class _Util:
+        CTRL_IN = CTRL_TYPE_VENDOR = CTRL_RECIPIENT_DEVICE = 0
+
+        @staticmethod
+        def build_request_type(*a):
+            return 0
+
+    monkeypatch.setattr(chip, "_open", lambda: _Dev(), raising=False)
+    monkeypatch.setattr(chip, "_usb", SimpleNamespace(util=_Util), raising=False)
+    sleeps = []
+    monkeypatch.setattr(barge_in.time, "sleep", lambda s: sleeps.append(s))
+    assert chip._floats(1, 2, 2) == (0.0, 0.0)
+    assert sleeps == [barge_in._USB_RETRY_PAUSE_S] * 3
+
+
+def test_the_watcher_tells_the_chip_the_lowest_energy_that_could_count():
+    class _FloorChip(_Chip):
+        def read_all(self, azimuth_floor=0.0):
+            self.floor = azimuth_floor
+            return super().read_all()
+
+    chip = _FloorChip()
+    w = BargeWatcher(ON, session_live=lambda: True, robot_speaking=lambda: True,
+                     send_stop=lambda: None, config=BargeConfig(), chip=chip, ducker=_Ducker())
+    w.tick(0.0)
+    assert chip.floor == 1.0e4
+
+
 class _Chip:
     def __init__(self):
         self.reading: ChipReading | None = _quiet()
