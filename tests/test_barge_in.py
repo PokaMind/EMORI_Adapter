@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import logging
 import math
 import statistics
 import threading
@@ -91,9 +92,11 @@ def test_at_speaker_75_it_stops_nearly_every_interruption_and_no_backchannel():
     stopped = sum(r["stopped"] for r in runs)
     latencies = [x for r in runs for x in r["latencies"]]
     assert sum(r["interruptions"] for r in runs) == 20
-    assert stopped >= 19
-    assert statistics.median(latencies) <= 1.1
-    assert max(latencies) <= 1.9
+    # 0.9 s / 0.5 s of speech / 0.5 s gaps: every interruption, including the 1.8 s one with
+    # word pauses that the old 0.33 s gap broke in both runs.
+    assert stopped == 20
+    assert statistics.median(latencies) <= 1.3
+    assert max(latencies) <= 1.6
     assert sum(r["backchannel_stops"] for r in runs) == 0
     assert sum(r["false_stops"] for r in runs) == 0
     assert sum(r["false_ducks"] for r in runs) <= 1
@@ -137,18 +140,18 @@ def test_what_counts_as_near_speech():
 
 def test_two_near_reads_duck_and_continued_speech_stops():
     d = BargeDetector(BargeConfig())
-    actions, _ = _feed(d, 0.0, [_near()] * 14)
+    actions, _ = _feed(d, 0.0, [_near()] * 20)
     assert actions[0] is None
     assert actions[1] == DUCK
     assert actions.count(STOP) == 1
     stop_at = actions.index(STOP) * 0.055
-    assert 0.6 <= stop_at < 0.7
+    assert 0.9 <= stop_at < 1.0
     assert d.state == BargeDetector.STOPPED
 
 
 def test_a_backchannel_only_dips_the_voice():
     d = BargeDetector(BargeConfig())
-    actions, t = _feed(d, 0.0, [_near()] * 6 + [_quiet()] * 8)
+    actions, t = _feed(d, 0.0, [_near()] * 6 + [_quiet()] * 12)    # gap_s is 0.5 s
     assert actions.count(DUCK) == 1
     assert actions.count(RELEASE) == 1
     assert STOP not in actions
@@ -157,11 +160,38 @@ def test_a_backchannel_only_dips_the_voice():
 
 def test_short_gaps_inside_a_sentence_keep_the_run():
     d = BargeDetector(BargeConfig())
-    pattern = [_near(), _near(), _near(), _quiet(), _quiet(), _quiet(), _near(), _near(),
-               _quiet(), _quiet(), _near(), _near(), _near()]
+    pattern = ([_near()] * 4 + [_quiet()] * 3 + [_near()] * 3 + [_quiet()] * 2 + [_near()] * 4
+               + [_quiet()] * 3 + [_near()] * 3)
     actions, _ = _feed(d, 0.0, pattern)
     assert RELEASE not in actions
     assert STOP in actions
+
+
+def test_a_word_pause_under_half_a_second_keeps_the_sentence_whole():
+    # Bench: a 1.8 s interruption with pauses between its words was missed in both runs
+    # while 0.33 s ended the run; 0.4 s of silence must not.
+    d = BargeDetector(BargeConfig())
+    pattern = [_near()] * 8 + [_quiet()] * 7 + [_near()] * 8
+    actions, _ = _feed(d, 0.0, pattern)
+    assert RELEASE not in actions
+    assert STOP in actions
+
+
+def test_a_sparse_burst_that_spans_the_window_does_not_stop():
+    # "vale ... si": it lasts past stop_span_s but holds under stop_min_speech_s of speech.
+    d = BargeDetector(BargeConfig())
+    pattern = [_near()] * 3 + [_quiet()] * 8 + [_near()] * 2 + [_quiet()] * 8 + [_near()] * 2
+    actions, _ = _feed(d, 0.0, pattern)
+    assert DUCK in actions
+    assert STOP not in actions
+
+
+def test_a_short_burst_only_dips_the_voice():
+    # The live false stop of 2026-12-11 was a burst of about 0.6 s: now only a dip.
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 11 + [_quiet()] * 12)
+    assert actions.count(DUCK) == 1 and actions.count(RELEASE) == 1
+    assert STOP not in actions
 
 
 def test_one_stray_read_does_nothing():
@@ -172,7 +202,7 @@ def test_one_stray_read_does_nothing():
 
 def test_stopped_stays_quiet_until_the_voice_ends_then_starts_clean():
     d = BargeDetector(BargeConfig())
-    _, t = _feed(d, 0.0, [_near()] * 14)
+    _, t = _feed(d, 0.0, [_near()] * 20)
     actions, t = _feed(d, t, [_near()] * 20)
     assert actions == [None] * 20
     assert d.feed(t, None, False) is None           # the voice ended
@@ -192,16 +222,16 @@ def test_no_face_is_needed_by_default():
     # The gaze tracker is mostly idle while the robot speaks: a learner in front read
     # 6-7 s stale within a minute on robot 1, so a face window blocked real interruptions.
     d = BargeDetector(BargeConfig())
-    actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=30.0)
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
     assert STOP in actions
 
 
 def test_a_face_window_when_set_blocks_a_stale_face_and_not_a_missing_signal():
     d = BargeDetector(BargeConfig(face_window_s=8.0))
-    actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=30.0)
-    assert actions == [None] * 14
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
+    assert actions == [None] * 20
     d = BargeDetector(BargeConfig(face_window_s=8.0))
-    actions, _ = _feed(d, 0.0, [_near()] * 14, face_age=None)
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=None)
     assert STOP in actions
 
 
@@ -336,6 +366,11 @@ class _Ducker:
     def __init__(self):
         self.events: list[str] = []
         self._ducked = False
+        self.base = 1.0
+
+    def set_base(self, volume):
+        self.events.append(f"base {volume}")
+        self.base = volume
 
     @property
     def ducked(self):
@@ -385,10 +420,10 @@ def test_on_it_ducks_then_asks_the_page_to_stop():
     w, state, chip, ducker = _watcher()
     _, t = _ticks(w, 0.0, 3)
     chip.reading = _near()
-    actions, t = _ticks(w, t, 14)
+    actions, t = _ticks(w, t, 20)
     assert DUCK in actions and STOP in actions
     assert state.stops == 1
-    assert "duck 0.6" in ducker.events
+    assert "duck 0.45" in ducker.events
     # The page stopped the reply: the voice ends and the volume comes back up.
     state.voice = False
     chip.reading = _quiet()
@@ -400,7 +435,7 @@ def test_on_it_ducks_then_asks_the_page_to_stop():
 def test_a_page_that_ignores_the_stop_gets_the_voice_back_after_the_grace():
     w, state, chip, ducker = _watcher()
     chip.reading = _near()
-    _, t = _ticks(w, 0.0, 14)
+    _, t = _ticks(w, 0.0, 20)
     assert state.stops == 1 and ducker.ducked
     chip.reading = _quiet()
     _, t = _ticks(w, t, int(2.5 / 0.055))
@@ -415,7 +450,7 @@ def test_a_page_that_ignores_the_stop_gets_the_voice_back_after_the_grace():
 def test_observe_decides_and_touches_nothing():
     w, state, chip, ducker = _watcher(OBSERVE)
     chip.reading = _near()
-    actions, _ = _ticks(w, 0.0, 14)
+    actions, _ = _ticks(w, 0.0, 20)
     assert DUCK in actions and STOP in actions
     assert state.stops == 0
     assert ducker.events == []
@@ -424,7 +459,7 @@ def test_observe_decides_and_touches_nothing():
 def test_on_does_nothing_until_the_page_says_it_can_stop_a_reply():
     w, state, chip, ducker = _watcher(page_can_stop=False)
     chip.reading = _near()
-    actions, t = _ticks(w, 0.0, 14)
+    actions, t = _ticks(w, 0.0, 20)
     assert DUCK in actions and STOP in actions     # decided and logged ...
     assert state.stops == 0                          # ... but no stop
     assert not any(e.startswith("duck") for e in ducker.events)   # and no dip
@@ -438,7 +473,7 @@ def test_on_does_nothing_until_the_page_says_it_can_stop_a_reply():
 def test_a_barge_the_page_skips_brings_the_voice_straight_back():
     w, state, chip, ducker = _watcher()
     chip.reading = _near()
-    _, t = _ticks(w, 0.0, 14)
+    _, t = _ticks(w, 0.0, 20)
     assert state.stops == 1 and ducker.ducked
     w.on_page_stage("barge-skipped", {"stage": "barge-skipped", "why": "intro"})
     assert not ducker.ducked
@@ -489,7 +524,7 @@ def test_a_pause_between_sentences_is_still_the_same_reply():
 def test_the_session_ending_drops_an_uncollected_stop_and_restores():
     w, state, chip, ducker = _watcher()
     chip.reading = _near()
-    _, t = _ticks(w, 0.0, 14)
+    _, t = _ticks(w, 0.0, 20)
     assert state.stops == 1
     state.live = False
     w.tick(t)
@@ -506,14 +541,14 @@ def test_a_stop_that_cannot_be_queued_restores_the_voice():
 
     w, state, chip, ducker = _watcher(send_stop=send_stop)
     chip.reading = _near()
-    _ticks(w, 0.0, 14)
+    _ticks(w, 0.0, 20)
     assert not ducker.ducked
 
 
 def test_status_reports_mode_and_counts():
     w, state, chip, ducker = _watcher()
     chip.reading = _near()
-    _ticks(w, 0.0, 14)
+    _ticks(w, 0.0, 20)
     st = w.status()
     assert st["mode"] == ON and st["stops"] == 1 and st["ducks"] == 1
     assert st["last"]["action"] == STOP
@@ -588,3 +623,72 @@ def test_the_session_shell_relays_the_verb_to_the_frame():
     assert "d.cmd==='barge'" in pages.SESSION_HTML
     assert "emoriCmd('barge')" in pages.SESSION_HTML
     assert barge_in.BARGE_CMD == "barge"
+
+
+# --- the quieter voice and the episode log (2026-12-11) ------------------------------------
+
+def test_on_plays_the_voice_at_voice_volume_and_dips_relative_to_it():
+    w, state, chip, ducker = _watcher()
+    w.start()
+    w.stop()
+    assert ducker.events[:2] == ["base 0.75", "restore"]
+    assert w._duck_level() == 0.45
+
+
+def test_observe_never_touches_the_volume():
+    w, state, chip, ducker = _watcher(OBSERVE)
+    w.start()
+    w.stop()
+    assert not any(e.startswith("base") for e in ducker.events)
+
+
+def test_voice_volume_comes_from_the_env_and_is_bounded(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_VOICE_VOLUME", "0.8")
+    monkeypatch.setenv("EMORI_BARGE_STOP_SPEECH_S", "0.7")
+    cfg = BargeConfig.from_env()
+    assert cfg.voice_volume == 0.8 and cfg.stop_min_speech_s == 0.7
+    monkeypatch.setenv("EMORI_BARGE_VOICE_VOLUME", "0.05")
+    assert BargeConfig.from_env().voice_volume == BargeConfig().voice_volume
+
+
+def test_the_ducker_restores_to_its_base_and_shuts_down_at_full_volume():
+    calls = []
+
+    def run(args, **_kw):
+        if args[0] == "pw-dump":
+            return SimpleNamespace(stdout=json.dumps([{"id": 40, "info": {"props": {
+                "node.name": "emori_voice.output"}}}]), returncode=0)
+        calls.append(args[-1])
+        return SimpleNamespace(stdout="", returncode=0)
+
+    d = VoiceDucker(marker=None, run=run)
+    d.set_base(0.75)
+    assert d._apply(0.75)
+    assert not d.ducked
+    d.set_target(0.45)
+    assert d.ducked
+    d.restore()
+    assert d._target == 0.75
+    assert d.restore_now()
+    assert calls[-1] == "1.00"
+
+
+def test_each_duck_is_logged_with_its_reads_numbers_only(caplog):
+    w, state, chip, ducker = _watcher()
+    caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _near()
+    _, t = _ticks(w, t, 20)
+    lines = [r.getMessage() for r in caplog.records if "[BARGE] episode" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith("[BARGE] episode stop near_rate=")
+    reads = lines[0].split(" ", 5)[5].split()
+    assert len(reads) >= 17
+    assert all(len(r.split("/")) == 6 for r in reads)      # +t/angle/flag/beam0/beam1/near
+    # a backchannel: logged as a release
+    w2, _s2, chip2, _d2 = _watcher()
+    caplog.clear()
+    chip2.reading = _near()
+    _, t2 = _ticks(w2, 0.0, 5)
+    chip2.reading = _quiet()
+    _ticks(w2, t2, 12)
+    assert any("[BARGE] episode release" in r.getMessage() for r in caplog.records)

@@ -14,8 +14,12 @@ tests/test_barge_in.py from the recorded chip readings (10 interruptions and 6
 backchannels such as "mm-hmm" per run, a voice in front of the robot):
 
 * duck once two reads in a row hear speech: about 0.35 s after the person starts;
-* stop once the speech has gone on for 0.6 s with no gap over 0.33 s: about 1 s after
-  the person starts; backchannels only duck the voice for a moment.
+* stop once the speech has gone on for 0.9 s, with no gap over 0.5 s and at least 0.5 s
+  of it heard as speech: about 1.25 s after the person starts; backchannels, a laugh or a
+  short "vale" only duck the voice.
+* while barge-in is on, the voice plays at 0.75 (EMORI_BARGE_VOICE_VOLUME): at full
+  volume the chip's echo canceller strips most of the person's voice (bench: 2/10
+  interruptions heard at 100 %, 19/20 at 75 %).
 
 So the decision here is a duck-then-stop state machine over those readings:
 
@@ -52,6 +56,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -84,6 +89,8 @@ _WPCTL = "wpctl"
 _PW_DUMP = "pw-dump"
 _CMD_TIMEOUT_S = 2.0
 _FULL_VOLUME = 1.0
+_EPISODE_PREROLL = 8      # reads kept before a duck (about 0.45 s)
+_EPISODE_MAX = 80         # an episode longer than this (about 4.5 s) is written anyway
 
 # The voice-delay loopback's playback stream: after the delay, so the room hears a duck
 # at once, and carrying only the robot's voice (deploy/robot/voice-delay.sh).
@@ -125,8 +132,17 @@ class BargeConfig:
     """The measured defaults; each one can be tuned per robot through the env."""
 
     duck_reads: int = 2                 # near-speech reads in a row before ducking
-    stop_span_s: float = 0.6            # speech this long (from its first read) -> stop
-    gap_s: float = 0.33                 # a silence longer than this ends the speech run
+    # Speech this long (from its first read) -> stop. 0.6 s let a short "vale", a laugh or a
+    # cough stop a reply on robot 1 (2026-12-11); 0.9 s blocks those, and the duck still
+    # answers within about 0.35 s, so the learner hears the robot yield at once.
+    stop_span_s: float = 0.9
+    # A silence longer than this ends the speech run. 0.33 s broke a sentence at its word
+    # pauses (bench: one 1.8 s interruption missed in both runs); 0.5 s keeps it whole.
+    gap_s: float = 0.5
+    # Near reads (x tick_s) a run needs before it stops: a sentence holds far more than a
+    # burst that merely spans stop_span_s ("vale ... si"). Bench at 75 %, with gap 0.5:
+    # 20/20 interruptions stopped (median 1.25 s, max 1.53 s), 0/12 backchannels, 0 false.
+    stop_min_speech_s: float = 0.5
     energy_threshold: float = 1.0e5     # beam 0/1 speech energy that counts as speech
     sector_deg: float = 60.0            # accept speech within this many degrees of front
     # A face seen this recently, 0 = not required (the default). The face signal is the
@@ -135,7 +151,12 @@ class BargeConfig:
     # blocked every interruption after the first. Barge-in already listens only in a live
     # roleplay and only to voices from the front.
     face_window_s: float = 0.0
-    duck_volume: float = 0.6            # wpctl (cubic) volume while ducked: about -13 dB
+    duck_volume: float = 0.6            # ducked = voice_volume x this (wpctl, cubic): about -13 dB
+    # The voice stream's level while barge-in is on. At full speaker volume the chip's echo
+    # canceller strips most of a person's voice while the robot talks: the bench stopped 2/10
+    # interruptions at 100 %, 5/10 at 85 % and 19/20 at 75 % with no false stop. 0.75 on the
+    # voice stream is the same loudness as the bench's 75 % speaker. Owner's call, 2026-12-11.
+    voice_volume: float = 0.75
     tick_s: float = 0.055               # read pace, as measured (about 18 reads/s)
     speaking_hold_s: float = 0.5        # a pause between sentences is still the same reply
     stop_grace_s: float = 3.0           # page did not stop the voice by then -> un-duck
@@ -149,10 +170,12 @@ class BargeConfig:
             duck_reads=int(_env_float("EMORI_BARGE_DUCK_READS", d.duck_reads, 1, 10)),
             stop_span_s=_env_float("EMORI_BARGE_STOP_SPAN_S", d.stop_span_s, 0.2, 3.0),
             gap_s=_env_float("EMORI_BARGE_GAP_S", d.gap_s, 0.1, 1.5),
+            stop_min_speech_s=_env_float("EMORI_BARGE_STOP_SPEECH_S", d.stop_min_speech_s, 0.0, 3.0),
             energy_threshold=_env_float("EMORI_BARGE_ENERGY", d.energy_threshold, 1.0, 1.0e9),
             sector_deg=_env_float("EMORI_BARGE_SECTOR_DEG", d.sector_deg, 5.0, 90.0),
             face_window_s=_env_float("EMORI_BARGE_FACE_S", d.face_window_s, 0.0, 60.0),
             duck_volume=_env_float("EMORI_BARGE_DUCK_VOLUME", d.duck_volume, 0.0, 1.0),
+            voice_volume=_env_float("EMORI_BARGE_VOICE_VOLUME", d.voice_volume, 0.2, 1.0),
             stop_grace_s=_env_float("EMORI_BARGE_STOP_GRACE_S", d.stop_grace_s, 0.5, 15.0),
         )
 
@@ -234,6 +257,7 @@ class BargeDetector:
         self.state = self.LISTEN
         self._run = 0
         self._run_start = 0.0
+        self._run_near = 0          # near reads since the run began (its amount of speech)
         self._last_near = 0.0
         self._speech_s = 0.0
         self._near_s = 0.0
@@ -289,7 +313,9 @@ class BargeDetector:
                 return None
             if self._run == 0:
                 self._run_start = now
+                self._run_near = 0
             self._run += 1
+            self._run_near += 1
             self._last_near = now
             if self._run >= self.config.duck_reads and self._face_ok(face_age):
                 self.state = self.DUCKED
@@ -298,7 +324,13 @@ class BargeDetector:
         # DUCKED
         if near:
             self._last_near = now
-            if now - self._run_start >= self.config.stop_span_s and self._face_ok(face_age):
+            self._run_near += 1
+            # A stop needs the run to have lasted stop_span_s AND to hold enough speech:
+            # pauses between words (up to gap_s) keep a sentence's run going, and a short
+            # burst ("vale", a laugh) never holds stop_min_speech_s of near reads.
+            if (now - self._run_start >= self.config.stop_span_s
+                    and self._run_near * self.config.tick_s >= self.config.stop_min_speech_s
+                    and self._face_ok(face_age)):
                 self.state = self.STOPPED
                 return STOP
             return None
@@ -339,6 +371,8 @@ class VoiceDucker:
         self.marker = marker
         self._run = run if run is not None else subprocess.run
         self._node_id: Optional[int] = None
+        # The voice's level when not ducked (``set_base``; barge-in on: voice_volume).
+        self.base = _FULL_VOLUME
         self._target = _FULL_VOLUME
         self._applied: Optional[float] = None
         self._cv = threading.Condition()
@@ -349,8 +383,14 @@ class VoiceDucker:
     @property
     def ducked(self) -> bool:
         with self._cv:
-            return self._target < _FULL_VOLUME or (
-                self._applied is not None and self._applied < _FULL_VOLUME)
+            return self._target < self.base or (
+                self._applied is not None and self._applied < self.base)
+
+    def set_base(self, volume: float) -> None:
+        """The level ``restore`` returns to (and below which the voice counts as ducked)."""
+
+        with self._cv:
+            self.base = max(0.0, min(_FULL_VOLUME, float(volume)))
 
     # -- requests ------------------------------------------------------------------------
     def set_target(self, volume: float) -> None:
@@ -368,10 +408,11 @@ class VoiceDucker:
         self.set_target(volume)
 
     def restore(self) -> None:
-        self.set_target(_FULL_VOLUME)
+        self.set_target(self.base)
 
     def restore_now(self) -> bool:
-        """Full volume, now, on this thread (start-up and shut-down)."""
+        """Full volume, now, on this thread (start-up and shut-down): WirePlumber remembers a
+        stream's volume, so a hub that stops leaves the voice as an untuned robot has it."""
 
         with self._cv:
             self._target = _FULL_VOLUME
@@ -530,6 +571,11 @@ class BargeWatcher:
         self._page_can_stop = False
         self._voice_seen_at: Optional[float] = None
         self._stopped_at: Optional[float] = None
+        # Episode log: the chip reads of each duck, with a short pre-roll, written as one line
+        # when it ends in a stop or a release (numbers only), so any false stop or miss can be
+        # explained afterwards. (t, reading, near) per read.
+        self._recent: deque = deque(maxlen=_EPISODE_PREROLL)
+        self._episode: Optional[list] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -537,13 +583,22 @@ class BargeWatcher:
     def start(self) -> None:
         if self.mode == OFF or self._thread is not None:
             return
+        if self.mode == ON:
+            # The quieter voice barge-in needs (voice_volume), from the start: every reply plays
+            # at it, a duck dips below it and a release comes back to it.
+            self.ducker.set_base(self.config.voice_volume)
+            self.ducker.restore()
         self._thread = threading.Thread(target=self._loop, name="barge-in", daemon=True)
         self._thread.start()
-        log.warning("[BARGE] watcher started: mode %s, duck after %d reads to %.2f, stop "
-                    "after %.2f s of speech (gaps <= %.2f s), sector +-%.0f deg, face %.0f s",
-                    self.mode, self.config.duck_reads, self.config.duck_volume,
-                    self.config.stop_span_s, self.config.gap_s, self.config.sector_deg,
-                    self.config.face_window_s)
+        log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f, "
+                    "stop after %.2f s of speech (gaps <= %.2f s), sector +-%.0f deg, face %.0f s",
+                    self.mode, self.config.voice_volume if self.mode == ON else 1.0,
+                    self.config.duck_reads, self._duck_level(), self.config.stop_span_s,
+                    self.config.gap_s, self.config.sector_deg, self.config.face_window_s)
+
+    def _duck_level(self) -> float:
+        base = self.config.voice_volume if self.mode == ON else 1.0
+        return round(base * self.config.duck_volume, 2)
 
     def stop(self) -> None:
         self._stop.set()
@@ -585,6 +640,7 @@ class BargeWatcher:
                 self.counters.failed_reads += 1
         was_disabled = self.detector.disabled
         action = self.detector.feed(now, reading, speaking, self._face_age())
+        self._note_read(now, reading, action)
         if self.detector.disabled and not was_disabled:
             self.counters.disabled_sessions += 1
         # After a stop the voice stays ducked until the reply has ended; a page that did
@@ -630,7 +686,7 @@ class BargeWatcher:
         if not acting:
             return
         if action == DUCK:
-            self.ducker.duck(self.config.duck_volume)
+            self.ducker.duck(self._duck_level())
         elif action == RELEASE:
             self._restore()
         elif action == STOP:
@@ -641,6 +697,37 @@ class BargeWatcher:
                 log.warning("[BARGE] the stop could not be queued", exc_info=True)
                 self._stopped_at = None
                 self._restore()
+
+    def _note_read(self, now: float, reading: Optional[ChipReading], action: Optional[str]) -> None:
+        if reading is None and self._episode is None:
+            return
+        row = (now, reading, self.detector.near_speech(reading))
+        if self._episode is None:
+            self._recent.append(row)
+            if action == DUCK:
+                self._episode = list(self._recent)
+                self._recent.clear()
+            return
+        self._episode.append(row)
+        if action in (STOP, RELEASE) or len(self._episode) >= _EPISODE_MAX:
+            self._log_episode(action or "cut", self._episode)
+            self._episode = None
+
+    def _log_episode(self, how: str, rows: list) -> None:
+        """One line per duck: each read as +t/angle/flag/beam0/beam1/near, energies in
+        thousands, t from the duck's first near read. Numbers only, never audio."""
+
+        start = next((t for t, _r, near in rows if near), rows[0][0])
+        parts = []
+        for t, r, near in rows:
+            if r is None:
+                parts.append(f"{t - start:+.2f}/-")
+                continue
+            e0, e1 = r.energies if r.energies is not None else (-1000.0, -1000.0)
+            parts.append(f"{t - start:+.2f}/{round(math.degrees(r.angle))}/{int(bool(r.speech))}/"
+                         f"{round(e0 / 1000)}/{round(e1 / 1000)}/{int(near)}")
+        log.warning("[BARGE] episode %s near_rate=%.3f reads=%d %s", how,
+                    self.detector.near_rate, len(rows), " ".join(parts))
 
     def on_page_stage(self, stage: str, body: dict) -> None:
         """The session page's barge-in reports (relayed debug stages, any thread).
