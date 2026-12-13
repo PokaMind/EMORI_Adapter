@@ -135,27 +135,35 @@ def gaze_to(yaw_deg: float, pitch_deg: float = 2.0, duration: float = 0.55,
     )
 
 
-def look_around(seq: int, reason: str = "attentive scan") -> MotionIntent:
-    """Gentle, visible scan so an ENGAGED robot looks alive (left / centre / right)."""
+def look_around(seq: int, reason: str = "attentive scan", *,
+                pitch_base: float = 0.0) -> MotionIntent:
+    """Gentle, visible scan so an ENGAGED robot looks alive (left / centre / right).
+
+    ``pitch_base`` lifts the whole scan (negative is up): in a session with no face held
+    it is the session look-up, so the scan sweeps at face height and can find the
+    learner's face rather than the room's tables."""
     yaw = (18.0, 0.0, -18.0, 0.0)[seq % 4]
-    pitch = 3.0 if seq % 2 == 0 else 6.0
+    pitch = pitch_base + (3.0 if seq % 2 == 0 else 6.0)
     return MotionIntent(kind="goto", head=HeadPose(yaw=yaw, pitch=pitch),
                         duration=0.6, interpolation="minjerk", reason=reason)
 
 
-def attentive_breath(seq: int, reason: str = "idle: listening") -> MotionIntent:
+def attentive_breath(seq: int, reason: str = "idle: listening", *,
+                     pitch_base: float = 0.0) -> MotionIntent:
     """The listening idle: a held attentive pose with a slow breath, not a scan.
 
     While the learner has the floor, ``look_around``'s 18-degree sweep reads as a
     robot that stopped listening, and it is a real motor motion beside an open
     microphone. This keeps the head on the person (yaw 0, a slightly raised gaze),
     and only breathes: 1-2 degrees of pitch and a millimetre of z, alternating, with
-    the antennas perked -- alive and attentive, and nearly silent.
+    the antennas perked -- alive and attentive, and nearly silent. ``pitch_base`` as for
+    ``look_around``.
     """
 
     up = seq % 2 == 0
     return MotionIntent(kind="goto",
-                        head=HeadPose(pitch=(-3.0 if up else -1.0), z=(1.0 if up else -1.0)),
+                        head=HeadPose(pitch=pitch_base + (-3.0 if up else -1.0),
+                                      z=(1.0 if up else -1.0)),
                         antennas=(0.75, -0.75) if up else ANTENNA_PERKED,
                         duration=1.2, interpolation="minjerk", reason=reason)
 

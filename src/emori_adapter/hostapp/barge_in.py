@@ -21,10 +21,19 @@ backchannels such as "mm-hmm" per run, a voice in front of the robot):
   volume the chip's echo canceller strips most of the person's voice (bench: 2/10
   interruptions heard at 100 %, 19/20 at 75 %).
 
+Only a person talking TO the robot may stop it. The array sits in the head and turns
+with it, and the head follows the learner's face (driver.py: the session looks up to face
+height first, so the face tracker can lock), so "ahead of the head" is the person the robot
+is looking at. A read is "near speech" when one of the chip's two focused beams carries
+speech energy while that beam itself points ahead (AEC_AZIMUTH_VALUES within beam_deg),
+and a face was seen recently. Owner's direction bench on robot 1, 2026-12-13, the owner
+talking over the robot from 16 places: every interruption made facing the robot stopped
+it; back turned, sideways, at either side, behind, 3 m away, short words and phone music
+did not (the previous gate, which trusted the chip's overall direction, stopped 13 times).
+
 So the decision here is a duck-then-stop state machine over those readings:
 
-* LISTEN: the robot speaks. Two "near speech" reads in a row (flag on, or beam 0/1
-  energy over the threshold), from in front of the robot -> DUCK.
+* LISTEN: the robot speaks. Two "near speech" reads in a row -> DUCK.
 * DUCKED: the robot's voice is turned down at once (the chip then hears the person even
   better). Speech still going ``stop_span_s`` after it began -> STOP: the page is told to
   stop the reply and listen. A gap longer than ``gap_s`` first -> RELEASE: a backchannel,
@@ -77,6 +86,11 @@ BARGE_CMD = "barge"
 # the fast one, 3 the auto-selected output).
 _DOA_RESID, _DOA_CMD = 20, 19
 _ENERGY_RESID, _ENERGY_CMD = 33, 80
+# Where each beam points (AEC_AZIMUTH_VALUES, radians, the direction's frame). The two
+# focused beams each lock onto a talker and can swap (robot 1: beam 0 moved from ahead to the
+# owner's side when they spoke from there), so each is judged at its own azimuth. All three
+# reads together take about 30 ms of the 55 ms tick, measured on robot 1.
+_AZIMUTH_RESID, _AZIMUTH_CMD = 33, 75
 _STATUS_OK = 0
 _STATUS_RETRY = 64
 # The energy read is answered "ask again" 30 to 90 times (about 0.2 ms each) before the
@@ -127,6 +141,20 @@ def _env_float(name: str, default: float, low: float, high: float) -> float:
     return value
 
 
+GATE_FRONT = "front"
+GATE_WIDE = "wide"
+
+
+def _env_gate(default: str) -> str:
+    raw = (os.environ.get("EMORI_BARGE_GATE", "") or "").strip().lower()
+    if not raw:
+        return default
+    if raw not in (GATE_FRONT, GATE_WIDE):
+        log.warning("EMORI_BARGE_GATE=%r is not front or wide; using %s", raw, default)
+        return default
+    return raw
+
+
 @dataclass(frozen=True)
 class BargeConfig:
     """The measured defaults; each one can be tuned per robot through the env."""
@@ -143,14 +171,37 @@ class BargeConfig:
     # burst that merely spans stop_span_s ("vale ... si"). Bench at 75 %, with gap 0.5:
     # 20/20 interruptions stopped (median 1.25 s, max 1.53 s), 0/12 backchannels, 0 false.
     stop_min_speech_s: float = 0.5
-    energy_threshold: float = 1.0e5     # beam 0/1 speech energy that counts as speech
-    sector_deg: float = 60.0            # accept speech within this many degrees of front
-    # A face seen this recently, 0 = not required (the default). The face signal is the
-    # robot node's gaze tracker, which is mostly idle while the robot speaks and gestures:
-    # on robot 1 a learner in front read 6-7 s stale within a minute, and an 8 s window
-    # blocked every interruption after the first. Barge-in already listens only in a live
-    # roleplay and only to voices from the front.
-    face_window_s: float = 0.0
+    # Which voices count as talking to the robot (EMORI_BARGE_GATE):
+    # * "front" (default): one of the chip's two focused beams points ahead of the head (its
+    #   own azimuth within beam_deg of front) and carries speech energy over
+    #   beam_flag_energy with the chip's speech flag on, or over beam_energy on its own.
+    #   The array turns with the head, and the head follows the learner's face, so "ahead"
+    #   is the person the robot is looking at. Thresholds from both benches together: the
+    #   flag alone with energy missed 7/20 of the laptop's quieter interruptions, energy
+    #   alone at 1e5 let 2 not-facing runs through.
+    #   Owner's direction bench, robot 1, 2026-12-13 (the robot talking at 0.75, the owner
+    #   talking over it from 16 places): every interruption made facing the robot from the
+    #   front stopped it; back turned, sideways, at either side, behind, 3 m away, short
+    #   words and phone music never did (0 false stops, against 13 for "wide").
+    # * "wide": the 2026-12-11 gate -- the flag OR any beam's energy, with the overall
+    #   direction within sector_deg. The chip's overall direction only reads about +-58 deg
+    #   (a voice at 45 deg and one at 90 deg both read ~55 deg, one behind reads as front),
+    #   so its +-60 deg sector let almost anything through.
+    gate: str = "front"
+    beam_energy: float = 3.0e5          # a front beam's speech energy that counts on its own
+    beam_flag_energy: float = 1.0e4     # ...and with the chip's speech flag on
+    beam_deg: float = 30.0              # that beam's azimuth within this of the head's front
+    energy_threshold: float = 1.0e5     # "wide": beam 0/1 speech energy that counts as speech
+    sector_deg: float = 60.0            # "wide": accept speech within this many degrees of front
+    # A face seen this recently (0 = not required). The front beam cannot tell front from
+    # back: on the owner's bench a voice right behind the robot stopped it 3 times, and only
+    # the face tracker (which sees nobody facing the robot from there) told them apart. The
+    # signal is the robot node's face tracker as the hub sees it; it only holds a face when
+    # the session looked up first (driver.py EMORI_GAZE_AFTER_LOOKUP=1) -- before that, a
+    # learner in front read 6-7 s stale within a minute and a face window blocked real
+    # interruptions. With it, a learner facing the robot read 0.2-0.5 s through the robot's
+    # speech. No face seen at all this session (camera off, nobody found) never blocks.
+    face_window_s: float = 3.0
     duck_volume: float = 0.6            # ducked = voice_volume x this (wpctl, cubic): about -13 dB
     # The voice stream's level while barge-in is on. At full speaker volume the chip's echo
     # canceller strips most of a person's voice while the robot talks: the bench stopped 2/10
@@ -171,6 +222,11 @@ class BargeConfig:
             stop_span_s=_env_float("EMORI_BARGE_STOP_SPAN_S", d.stop_span_s, 0.2, 3.0),
             gap_s=_env_float("EMORI_BARGE_GAP_S", d.gap_s, 0.1, 1.5),
             stop_min_speech_s=_env_float("EMORI_BARGE_STOP_SPEECH_S", d.stop_min_speech_s, 0.0, 3.0),
+            gate=_env_gate(d.gate),
+            beam_energy=_env_float("EMORI_BARGE_BEAM_ENERGY", d.beam_energy, 1.0, 1.0e9),
+            beam_flag_energy=_env_float("EMORI_BARGE_BEAM_FLAG_ENERGY", d.beam_flag_energy,
+                                        0.0, 1.0e9),
+            beam_deg=_env_float("EMORI_BARGE_BEAM_DEG", d.beam_deg, 5.0, 90.0),
             energy_threshold=_env_float("EMORI_BARGE_ENERGY", d.energy_threshold, 1.0, 1.0e9),
             sector_deg=_env_float("EMORI_BARGE_SECTOR_DEG", d.sector_deg, 5.0, 90.0),
             face_window_s=_env_float("EMORI_BARGE_FACE_S", d.face_window_s, 0.0, 60.0),
@@ -183,12 +239,16 @@ class BargeConfig:
 @dataclass(frozen=True)
 class ChipReading:
     """One look at the chip: direction (radians, in the chip's frame: 0 left, pi/2 front,
-    pi right), its speech flag, and beams 0 and 1's speech energies (None when that part
-    of the read failed)."""
+    pi right), its speech flag, beams 0 and 1's speech energies, and where those two beams
+    point (``AEC_AZIMUTH_VALUES``, same frame). Each part is None when its read failed.
+
+    The array sits in the head, so every angle here turns with the head: "front" is
+    wherever the robot is looking."""
 
     angle: float
     speech: bool
     energies: Optional[tuple[float, float]] = None
+    azimuths: Optional[tuple[float, float]] = None
 
 
 class ChipSpeech(ChipDirection):
@@ -213,7 +273,16 @@ class ChipSpeech(ChipDirection):
         energies = None
         if energy is not None and all(math.isfinite(v) for v in energy[:2]):
             energies = (energy[0], energy[1])
-        return ChipReading(angle=doa[0], speech=doa[1] > 0.0, energies=energies)
+        try:
+            azimuth = self._floats(_AZIMUTH_RESID, _AZIMUTH_CMD, 4)
+        except Exception:  # noqa: BLE001
+            log.debug("azimuth read failed", exc_info=True)
+            azimuth = None
+        azimuths = None
+        if azimuth is not None and all(math.isfinite(v) for v in azimuth[:2]):
+            azimuths = (azimuth[0], azimuth[1])
+        return ChipReading(angle=doa[0], speech=doa[1] > 0.0, energies=energies,
+                           azimuths=azimuths)
 
     def _floats(self, resid: int, cmd: int, count: int) -> Optional[tuple[float, ...]]:
         device = self._open()
@@ -263,6 +332,10 @@ class BargeDetector:
         self._near_s = 0.0
         self._last_t: Optional[float] = None
         self.near_rate = 0.0
+        # Runs of speech ahead that would have ducked but for a stale face: an interruption
+        # the face check refused, counted once per run so the hub can say so in its log.
+        self.face_blocks = 0
+        self._blocked_this_run = False
 
     # -- the gates ---------------------------------------------------------------------
     def near_speech(self, reading: Optional[ChipReading]) -> bool:
@@ -270,6 +343,8 @@ class BargeDetector:
 
         if reading is None:
             return False
+        if self.config.gate == GATE_FRONT:
+            return self._front_beam(reading)
         loud = False
         if reading.energies is not None:
             loud = max(reading.energies) > self.config.energy_threshold
@@ -277,6 +352,24 @@ class BargeDetector:
             return False
         off_front = abs(math.degrees(reading.angle - FRONT_RAD))
         return off_front <= self.config.sector_deg
+
+    def _front_beam(self, reading: ChipReading) -> bool:
+        """Speech, carried by a focused beam that points ahead of the head.
+
+        Each beam's energy is judged at that beam's own azimuth, never at the overall
+        direction: on robot 1 a voice at the robot's side lands in a beam pointing at the
+        side (the beam ahead reads near 0) while the overall direction still reads inside
+        the old sector. With no azimuth read the overall direction stands in for both."""
+
+        if reading.energies is None:
+            return False
+        azimuths = reading.azimuths if reading.azimuths is not None else (reading.angle,) * 2
+        floor = self.config.beam_flag_energy if reading.speech else self.config.beam_energy
+        for energy, azimuth in zip(reading.energies, azimuths):
+            if (energy > floor
+                    and abs(math.degrees(azimuth - FRONT_RAD)) <= self.config.beam_deg):
+                return True
+        return False
 
     def _face_ok(self, face_age: Optional[float]) -> bool:
         if self.config.face_window_s <= 0 or face_age is None:
@@ -293,6 +386,7 @@ class BargeDetector:
             was_ducked = self.state == self.DUCKED
             self.state = self.LISTEN
             self._run = 0
+            self._blocked_this_run = False
             return RELEASE if was_ducked else None
         near = self.near_speech(reading)
         if reading is not None:
@@ -310,6 +404,7 @@ class BargeDetector:
         if self.state == self.LISTEN:
             if not near:
                 self._run = 0
+                self._blocked_this_run = False
                 return None
             if self._run == 0:
                 self._run_start = now
@@ -317,9 +412,13 @@ class BargeDetector:
             self._run += 1
             self._run_near += 1
             self._last_near = now
-            if self._run >= self.config.duck_reads and self._face_ok(face_age):
-                self.state = self.DUCKED
-                return DUCK
+            if self._run >= self.config.duck_reads:
+                if self._face_ok(face_age):
+                    self.state = self.DUCKED
+                    return DUCK
+                if not self._blocked_this_run:
+                    self._blocked_this_run = True
+                    self.face_blocks += 1
             return None
         # DUCKED
         if near:
@@ -532,6 +631,7 @@ class BargeCounters:
     releases: int = 0
     stops: int = 0
     disabled_sessions: int = 0
+    face_blocked: int = 0
     sessions: int = 0
     cut_by_page: int = 0
     skipped_by_page: int = 0
@@ -590,11 +690,15 @@ class BargeWatcher:
             self.ducker.restore()
         self._thread = threading.Thread(target=self._loop, name="barge-in", daemon=True)
         self._thread.start()
+        c = self.config
+        where = (f"front beam (> {c.beam_energy:.0f}, {c.beam_flag_energy:.0f} with the flag, "
+                 f"within +-{c.beam_deg:.0f} deg)" if c.gate == GATE_FRONT
+                 else f"wide (flag or > {c.energy_threshold:.0f}, sector +-{c.sector_deg:.0f} deg)")
         log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f, "
-                    "stop after %.2f s of speech (gaps <= %.2f s), sector +-%.0f deg, face %.0f s",
-                    self.mode, self.config.voice_volume if self.mode == ON else 1.0,
-                    self.config.duck_reads, self._duck_level(), self.config.stop_span_s,
-                    self.config.gap_s, self.config.sector_deg, self.config.face_window_s)
+                    "stop after %.2f s of speech (gaps <= %.2f s), gate %s, face %.1f s",
+                    self.mode, c.voice_volume if self.mode == ON else 1.0,
+                    c.duck_reads, self._duck_level(), c.stop_span_s, c.gap_s, where,
+                    c.face_window_s)
 
     def _duck_level(self) -> float:
         base = self.config.voice_volume if self.mode == ON else 1.0
@@ -639,8 +743,14 @@ class BargeWatcher:
             if reading is None:
                 self.counters.failed_reads += 1
         was_disabled = self.detector.disabled
+        blocks_before = self.detector.face_blocks
         action = self.detector.feed(now, reading, speaking, self._face_age())
         self._note_read(now, reading, action)
+        if self.detector.face_blocks != blocks_before:
+            self.counters.face_blocked += 1
+            angle = round(math.degrees(reading.angle)) if reading is not None else None
+            log.warning("[BARGE] speech ahead (direction %s deg) but no face for %s s: not "
+                        "ducking", angle, self._face_age())
         if self.detector.disabled and not was_disabled:
             self.counters.disabled_sessions += 1
         # After a stop the voice stays ducked until the reply has ended; a page that did
@@ -714,8 +824,9 @@ class BargeWatcher:
             self._episode = None
 
     def _log_episode(self, how: str, rows: list) -> None:
-        """One line per duck: each read as +t/angle/flag/beam0/beam1/near, energies in
-        thousands, t from the duck's first near read. Numbers only, never audio."""
+        """One line per duck: each read as +t/angle/flag/beam0/beam1/az0/az1/near, energies
+        in thousands, angles in degrees (90 = ahead of the head), t from the duck's first
+        near read, then the face age. Numbers only, never audio."""
 
         start = next((t for t, _r, near in rows if near), rows[0][0])
         parts = []
@@ -724,10 +835,12 @@ class BargeWatcher:
                 parts.append(f"{t - start:+.2f}/-")
                 continue
             e0, e1 = r.energies if r.energies is not None else (-1000.0, -1000.0)
+            az = ("/".join(str(round(math.degrees(a))) for a in r.azimuths)
+                  if r.azimuths is not None else "-/-")
             parts.append(f"{t - start:+.2f}/{round(math.degrees(r.angle))}/{int(bool(r.speech))}/"
-                         f"{round(e0 / 1000)}/{round(e1 / 1000)}/{int(near)}")
-        log.warning("[BARGE] episode %s near_rate=%.3f reads=%d %s", how,
-                    self.detector.near_rate, len(rows), " ".join(parts))
+                         f"{round(e0 / 1000)}/{round(e1 / 1000)}/{az}/{int(near)}")
+        log.warning("[BARGE] episode %s near_rate=%.3f reads=%d face=%s %s", how,
+                    self.detector.near_rate, len(rows), self._face_age(), " ".join(parts))
 
     def on_page_stage(self, stage: str, body: dict) -> None:
         """The session page's barge-in reports (relayed debug stages, any thread).
@@ -768,5 +881,6 @@ class BargeWatcher:
                 "ducked": self.ducker.ducked if self.mode == ON else False,
                 "ducks": c.ducks, "releases": c.releases, "stops": c.stops,
                 "sessions": c.sessions, "disabled_sessions": c.disabled_sessions,
+                "face_blocked": c.face_blocked,
                 "cut_by_page": c.cut_by_page, "skipped_by_page": c.skipped_by_page,
                 "reads": c.reads, "failed_reads": c.failed_reads, "last": c.last}

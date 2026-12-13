@@ -26,11 +26,15 @@ FRONT = FRONT_RAD
 
 
 def _near(angle: float = FRONT) -> ChipReading:
-    return ChipReading(angle=angle, speech=True, energies=(0.0, 0.0))
+    """A person speaking from ``angle``: the flag on, and beam 0 pointing there carrying
+    their speech energy (beam 1 elsewhere and quiet)."""
+    return ChipReading(angle=angle, speech=True, energies=(5.0e5, 0.0),
+                       azimuths=(angle, FRONT - math.radians(58)))
 
 
 def _quiet(angle: float = FRONT) -> ChipReading:
-    return ChipReading(angle=angle, speech=False, energies=(10.0, 10.0))
+    return ChipReading(angle=angle, speech=False, energies=(10.0, 10.0),
+                       azimuths=(angle, FRONT - math.radians(58)))
 
 
 # --- the decision, replayed on the recorded chip readings --------------------------------
@@ -93,14 +97,96 @@ def test_at_speaker_75_it_stops_nearly_every_interruption_and_no_backchannel():
     latencies = [x for r in runs for x in r["latencies"]]
     assert sum(r["interruptions"] for r in runs) == 20
     # 0.9 s / 0.5 s of speech / 0.5 s gaps: every interruption, including the 1.8 s one with
-    # word pauses that the old 0.33 s gap broke in both runs.
+    # word pauses that the old 0.33 s gap broke in both runs. The front gate needs speech
+    # energy in a beam ahead (a laptop voice, quieter than a person at 1 m): a little later
+    # than the wide gate's 1.25 s median, never a miss.
     assert stopped == 20
-    assert statistics.median(latencies) <= 1.3
-    assert max(latencies) <= 1.6
+    assert statistics.median(latencies) <= 1.4
+    assert max(latencies) <= 2.8
     assert sum(r["backchannel_stops"] for r in runs) == 0
     assert sum(r["false_stops"] for r in runs) == 0
     assert sum(r["false_ducks"] for r in runs) <= 1
     assert not any(r["disabled"] for r in runs)
+
+
+def _directions(run: str) -> dict[str, list[tuple[float, ChipReading, float | None]]]:
+    """The owner's direction bench: per trial, (t, reading, face age) while the robot talked."""
+
+    def num(v: str) -> float | None:
+        return float(v) if v else None
+
+    trials: dict[str, list] = {}
+    with gzip.open(FIXTURES / f"{run}.csv.gz", "rt", encoding="utf-8") as fh:
+        next(fh)
+        for line in fh:
+            trial, t, doa, flag, e0, e1, az0, az1, face = line.rstrip("\n").split(",")
+            reading = None
+            if doa:
+                reading = ChipReading(
+                    angle=float(doa), speech=flag == "1",
+                    energies=(float(e0), float(e1)) if e0 and e1 else None,
+                    azimuths=(float(az0), float(az1)) if az0 and az1 else None)
+            trials.setdefault(trial, []).append((float(t), reading, num(face)))
+    return trials
+
+
+def _direction_stops(run: str, config: BargeConfig, *, use_face: bool = True) -> dict[str, int]:
+    """Stops per trial. The bench was duck-only (a would-be stop kept the voice ducked and the
+    person talking), so each stop starts a new listen, and the self-check -- which on the
+    robot only ever sees speech up to a stop -- is out of the way."""
+
+    config = BargeConfig(**{**config.__dict__, "selfcheck_speech_s": 1e9})
+    stops = {}
+    for trial, rows in _directions(run).items():
+        d = BargeDetector(config)
+        n = 0
+        for t, reading, face in rows:
+            if d.feed(t, reading, True, face if use_face else None) == STOP:
+                n += 1
+                d.state, d._run = BargeDetector.LISTEN, 0
+        stops[trial] = n
+    return stops
+
+
+def _expect(run: str) -> dict[str, str]:
+    meta = json.loads((FIXTURES / "events.json").read_text(encoding="utf-8"))
+    return meta["directions"]["expect"][run]
+
+
+def test_only_a_person_facing_the_robot_from_the_front_stops_it():
+    # Run a: the robot's head stayed near level, so the face tracker never held the owner
+    # (the state before EMORI_GAZE_AFTER_LOOKUP): replayed as no face signal, the beam alone
+    # decides.
+    stops = _direction_stops("owner_directions_a", BargeConfig(), use_face=False)
+    expect = _expect("owner_directions_a")
+    for trial, n in stops.items():
+        if expect[trial] == "stop" and "45" not in trial:
+            assert n >= 1, trial          # facing the robot, from the front
+        elif expect[trial] != "stop":
+            assert n == 0, trial          # back turned, sideways, side, behind, far, words, music
+    # At 45 deg the person is outside the beam ahead until the head turns to them.
+    assert stops["t05_left45_face"] == 0 and stops["t06_right45_face"] == 0
+
+
+def test_the_wide_gate_stopped_for_voices_not_facing_the_robot():
+    stops = _direction_stops("owner_directions_a", BargeConfig(gate="wide"), use_face=False)
+    expect = _expect("owner_directions_a")
+    false = sum(n for trial, n in stops.items() if expect[trial] != "stop")
+    assert false >= 10
+
+
+def test_a_voice_behind_the_robot_is_told_apart_only_by_the_face():
+    # Run b: the head looked up first, so the face tracker held the owner while they faced it.
+    expect = _expect("owner_directions_b")
+    with_face = _direction_stops("owner_directions_b", BargeConfig())
+    for trial in ("s01_front_face", "s07_front_face"):
+        assert with_face[trial] >= 1
+    for trial, n in with_face.items():
+        if expect[trial] != "stop":
+            assert n == 0, trial
+    # Without the face signal, the front beam hears a voice right behind the robot as ahead.
+    no_face = _direction_stops("owner_directions_b", BargeConfig(), use_face=False)
+    assert no_face["s06_behind"] >= 1
 
 
 def test_at_speaker_100_without_a_duck_it_misses_but_never_stops_wrongly():
@@ -125,17 +211,40 @@ def _feed(detector: BargeDetector, start: float, readings, *, speaking: bool = T
     return actions, t
 
 
+def _beams(e0, e1, az0=FRONT, az1=FRONT - math.radians(58), *, flag=False, angle=FRONT):
+    return ChipReading(angle=angle, speech=flag, energies=(e0, e1), azimuths=(az0, az1))
+
+
 def test_what_counts_as_near_speech():
+    # The front gate: a focused beam that points ahead of the head carries the speech.
     d = BargeDetector(BargeConfig())
     assert d.near_speech(_near())
+    assert d.near_speech(_beams(2.0e4, 0.0, flag=True))           # flag + a little energy
+    assert not d.near_speech(_beams(5.0e3, 0.0, flag=True))       # flag over nothing
+    assert d.near_speech(_beams(4.0e5, 0.0))                      # strong energy alone
+    assert not d.near_speech(_beams(2.0e5, 0.0))                  # weaker energy alone
+    assert d.near_speech(_beams(0.0, 4.0e5, az0=FRONT + 1.0, az1=FRONT))   # beam 1 ahead
+    assert not d.near_speech(ChipReading(FRONT, True, None))
+    assert not d.near_speech(None)
+    # A beam is judged at its OWN azimuth: the energy of a beam at the side never counts,
+    # whatever the overall direction says (robot 1: a voice at 90 deg read ~55 deg overall).
+    assert d.near_speech(_beams(5.0e5, 0.0, az0=FRONT + math.radians(29), flag=True))
+    assert not d.near_speech(_beams(5.0e5, 0.0, az0=FRONT + math.radians(31), flag=True))
+    assert not d.near_speech(_beams(0.0, 9.0e5, flag=True, angle=FRONT))   # side beam loud
+    # No azimuth read: the overall direction stands in for both beams.
+    assert d.near_speech(ChipReading(FRONT, True, (5.0e5, 0.0), None))
+    assert not d.near_speech(ChipReading(FRONT + math.radians(50), True, (5.0e5, 0.0), None))
+
+
+def test_the_wide_gate_is_the_old_rule():
+    d = BargeDetector(BargeConfig(gate="wide"))
+    assert d.near_speech(ChipReading(FRONT, True, (0.0, 0.0)))
     assert d.near_speech(ChipReading(FRONT, False, (2.0e5, 0.0)))   # energy alone
     assert d.near_speech(ChipReading(FRONT, False, (0.0, 2.0e5)))
     assert not d.near_speech(ChipReading(FRONT, False, (9.0e4, 9.0e4)))
     assert not d.near_speech(ChipReading(FRONT, False, None))
-    assert not d.near_speech(None)
-    assert d.near_speech(_near(FRONT + math.radians(59)))
-    assert not d.near_speech(_near(FRONT + math.radians(61)))   # from the side
-    assert not d.near_speech(_near(FRONT - math.radians(70)))
+    assert d.near_speech(ChipReading(FRONT + math.radians(59), True, (0.0, 0.0)))
+    assert not d.near_speech(ChipReading(FRONT + math.radians(61), True, (0.0, 0.0)))
 
 
 def test_two_near_reads_duck_and_continued_speech_stops():
@@ -218,21 +327,43 @@ def test_the_voice_ending_while_ducked_releases():
     assert d.feed(1.0, None, False) == RELEASE
 
 
-def test_no_face_is_needed_by_default():
-    # The gaze tracker is mostly idle while the robot speaks: a learner in front read
-    # 6-7 s stale within a minute on robot 1, so a face window blocked real interruptions.
+def test_a_recent_face_is_needed_and_a_missing_signal_never_blocks():
+    # The front beam cannot tell front from back; nobody behind the robot shows it a face.
     d = BargeDetector(BargeConfig())
-    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
-    assert STOP in actions
-
-
-def test_a_face_window_when_set_blocks_a_stale_face_and_not_a_missing_signal():
-    d = BargeDetector(BargeConfig(face_window_s=8.0))
+    assert d.config.face_window_s == 3.0
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
     assert actions == [None] * 20
-    d = BargeDetector(BargeConfig(face_window_s=8.0))
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=2.5)
+    assert STOP in actions
+    # No face seen at all this session (camera off, nobody found): the beam alone decides.
+    d = BargeDetector(BargeConfig())
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=None)
     assert STOP in actions
+    d = BargeDetector(BargeConfig(face_window_s=0.0))
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
+    assert STOP in actions
+
+
+def test_an_interruption_refused_for_a_stale_face_is_counted_once_per_run():
+    d = BargeDetector(BargeConfig())
+    actions, t = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
+    assert actions == [None] * 20 and d.face_blocks == 1
+    _, t = _feed(d, t, [_quiet()] * 3, face_age=30.0)
+    _feed(d, t, [_near()] * 5, face_age=30.0)
+    assert d.face_blocks == 2
+
+
+def test_the_watcher_logs_an_interruption_the_face_check_refused(caplog):
+    w, state, chip, ducker = _watcher(face_age=lambda: 12.0)
+    caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
+    chip.reading = _near()
+    _ticks(w, 0.0, 20)
+    assert not any(e.startswith("duck") for e in ducker.events)
+    assert w.counters.face_blocked == 1
+    assert w.status()["face_blocked"] == 1
+    lines = [r.getMessage() for r in caplog.records if "no face for" in r.getMessage()]
+    assert lines == ["[BARGE] speech ahead (direction 90 deg) but no face for 12.0 s: not ducking"]
 
 
 def test_a_robot_that_hears_itself_switches_barge_in_off_for_the_session():
@@ -401,7 +532,8 @@ def _watcher(mode=ON, page_can_stop=True, **kw):
     chip, ducker = _Chip(), _Ducker()
     w = BargeWatcher(mode, session_live=lambda: state.live, robot_speaking=lambda: state.voice,
                      send_stop=kw.pop("send_stop", send_stop), drop_stop=drop_stop,
-                     face_age=lambda: 1.0, config=BargeConfig(), chip=chip, ducker=ducker, **kw)
+                     face_age=kw.pop("face_age", lambda: 1.0), config=BargeConfig(), chip=chip,
+                     ducker=ducker, **kw)
     if page_can_stop:
         w.on_page_stage("caps", {"type": "pokamind_emori_dbg", "stage": "caps", "endAck": 1,
                                  "reprompt": 1, "barge": 1})
@@ -681,9 +813,11 @@ def test_each_duck_is_logged_with_its_reads_numbers_only(caplog):
     _, t = _ticks(w, t, 20)
     lines = [r.getMessage() for r in caplog.records if "[BARGE] episode" in r.getMessage()]
     assert len(lines) == 1 and lines[0].startswith("[BARGE] episode stop near_rate=")
-    reads = lines[0].split(" ", 5)[5].split()
+    assert " face=1.0 " in lines[0]
+    reads = lines[0].split(" ", 6)[6].split()
     assert len(reads) >= 17
-    assert all(len(r.split("/")) == 6 for r in reads)      # +t/angle/flag/beam0/beam1/near
+    # +t/angle/flag/beam0/beam1/az0/az1/near
+    assert all(len(r.split("/")) == 8 for r in reads)
     # a backchannel: logged as a release
     w2, _s2, chip2, _d2 = _watcher()
     caplog.clear()

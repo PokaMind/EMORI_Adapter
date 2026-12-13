@@ -326,3 +326,97 @@ def test_a_preempting_session_does_not_flap_the_detector_off_and_on():
 
     assert client.gaze_calls == [True]
     assert driver._gaze_push_pending is False    # noqa: SLF001 - drained, not stranded
+
+
+# --- EMORI_GAZE_AFTER_LOOKUP: arm at the look-up, so the node relaxes to face height ---
+
+
+def _wait_for(predicate, timeout: float = 2.0) -> bool:
+    import time as _time
+
+    end = _time.monotonic() + timeout
+    while _time.monotonic() < end:
+        if predicate():
+            return True
+        _time.sleep(0.01)
+    return predicate()
+
+
+def test_with_gaze_after_lookup_the_detector_waits_for_the_greeting_and_look_up(monkeypatch):
+    """The node takes the pose commanded at the instant it is armed as the pose it relaxes
+    back to. Armed while the greeting is still queued, that was the pre-session pose (a
+    standing learner's waist), so the first lost face never came back into view."""
+
+    from emori_adapter.hostapp import driver as driver_mod
+
+    monkeypatch.setenv("EMORI_GAZE_AFTER_LOOKUP", "1")
+    monkeypatch.setattr(driver_mod, "_GAZE_ARM_MIN_S", 0.0)
+    client = DryRunRobotClient()
+    driver = _driver(client)
+    driver.set_head_reserved(lambda: False)
+    driver.player.busy = True            # the greeting and the look-up are playing
+
+    driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
+    assert driver.gaze_allowed() is False
+    assert True not in client.gaze_calls
+    # Both batches went in: the greeting, then the look-up to face height.
+    assert driver.player.batches[-1][0].reason == "look up at the person (session start)"
+
+    driver.player.busy = False           # ...and have played
+    assert _wait_for(lambda: client.gaze_calls[-1:] == [True])
+    assert driver.gaze_allowed() is True
+
+
+def test_a_player_that_stays_busy_does_not_hold_the_detector_off_for_long(monkeypatch):
+    from emori_adapter.hostapp import driver as driver_mod
+
+    monkeypatch.setenv("EMORI_GAZE_AFTER_LOOKUP", "1")
+    monkeypatch.setattr(driver_mod, "_GAZE_ARM_MIN_S", 0.0)
+    monkeypatch.setattr(driver_mod, "_GAZE_ARM_MAX_S", 0.2)
+    client = DryRunRobotClient()
+    driver = _driver(client)
+    driver.player.busy = True            # an early sentence keeps the player busy
+
+    driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
+    assert driver.gaze_allowed() is False
+    assert _wait_for(lambda: client.gaze_calls[-1:] == [True])
+
+
+def test_the_session_ending_before_the_look_up_never_arms_the_detector(monkeypatch):
+    from emori_adapter.hostapp import driver as driver_mod
+
+    monkeypatch.setenv("EMORI_GAZE_AFTER_LOOKUP", "1")
+    monkeypatch.setattr(driver_mod, "_GAZE_ARM_MIN_S", 0.0)
+    monkeypatch.setattr(driver_mod, "_GAZE_ARM_MAX_S", 0.3)
+    client = DryRunRobotClient()
+    driver = _driver(client)
+    driver.player.busy = True
+
+    driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
+    driver.abort_unstarted_session("iframe never came up")
+    import time as _time
+
+    _time.sleep(0.5)
+    assert True not in client.gaze_calls
+
+
+def test_with_no_face_held_the_engagement_poses_are_lifted_to_face_height(monkeypatch):
+    import time as _time
+
+    from emori_adapter.behavior import repertoire as R
+    from emori_adapter.hostapp.driver import attend_up_pitch_deg
+
+    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "1")
+    driver = _driver()
+    driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
+    scan = R.look_around(0, reason="maintain attentive gaze")
+    wiggle = R.perk_antennas()
+    lifted = driver._at_face_height([scan, wiggle])          # noqa: SLF001
+    assert lifted[0].head.pitch == scan.head.pitch + attend_up_pitch_deg()
+    assert lifted[0].head.yaw == scan.head.yaw
+    assert lifted[1] is wiggle                                # no head pose: untouched
+    driver.last_face_seen_at = _time.monotonic()              # a face held: relative to it
+    assert driver._at_face_height([scan])[0] is scan          # noqa: SLF001
+    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "0")
+    driver.last_face_seen_at = None
+    assert driver._at_face_height([scan])[0] is scan          # noqa: SLF001

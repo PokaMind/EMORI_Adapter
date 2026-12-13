@@ -99,5 +99,38 @@
    "robot_t": 140.2,
    "dur": 1.53
   }
- ]
+ ],
+ "directions": {
+  "note": "Owner's direction bench, robot 1, 2026-12-13: the robot talks at voice 0.75 while the owner talks over it from each place for 14 s (duck-only: a would-be stop keeps the voice ducked). Chip numbers and the face tracker's age only, no audio. Run a: head near level (no face found). Run b: the head looked up first, so the face tracker locked when the owner faced it from the front. expect: stop = talking to the robot, none/duck = must never stop it. The 45-degree trials need the head to turn towards the person (face tracking), which it did not in either run.",
+  "expect": {
+   "owner_directions_a": {
+    "t01_quiet_front": "none",
+    "t02_front_face": "stop",
+    "t03_front_face": "stop",
+    "t04_front_quiet": "stop",
+    "t05_left45_face": "stop",
+    "t06_right45_face": "stop",
+    "t07_front_back": "none",
+    "t08_front_sideways": "none",
+    "t09_left90_away": "none",
+    "t10_right90_away": "none",
+    "t11_behind": "none",
+    "t12_far_away": "none",
+    "t13_backchannel": "duck",
+    "t14_noise": "none",
+    "t15_noise_face": "stop",
+    "t16_front_face": "stop"
+   },
+   "owner_directions_b": {
+    "s01_front_face": "stop",
+    "s02_left45_face": "stop",
+    "s03_right45_face": "stop",
+    "s04_front_back": "none",
+    "s05_left90_away": "none",
+    "s06_behind": "none",
+    "s07_front_face": "stop",
+    "s08_left45_face": "stop"
+   }
+  }
+ }
 }

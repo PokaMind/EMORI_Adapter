@@ -154,6 +154,36 @@ def attend_up_pitch_deg() -> float:
     return clamped
 
 
+# Face tracking in a training session, which barge-in leans on (the mic array turns with
+# the head, so "in front of the mics" is "where the head looks"). Measured on robot 1,
+# 2026-12-13 (owner's direction bench): with the head near level the camera framed a
+# standing learner's body and never their face, so the tracker never locked; looking up
+# FIRST, it locked within seconds and held the face (age 0.2-0.5 s) all through the
+# robot's speech.
+#
+# The node captures the pose COMMANDED at the instant gaze is armed as the pose it relaxes
+# back to after losing a face (gaze/controller.py ``set_enabled``). Armed straight after
+# start_session queued its moves, that was the pose from BEFORE the greeting, so the first
+# lost face walked the head back down to a standing learner's waist, where the face never
+# came back into view. EMORI_GAZE_AFTER_LOOKUP=1: arm only once those moves have played,
+# so the look-up is what it relaxes to. Default off (the old order); on for robot 1.
+_GAZE_ARM_MIN_S = 0.3   # the queued greeting has registered as a busy player
+_GAZE_ARM_MAX_S = 8.0   # a player still busy by then (an early sentence) arms anyway
+# A face the node selected within this long is "held": the node composes every other
+# author's head pose onto the face aim, so idle and engagement poses stay neutral-relative.
+# Otherwise they are authored at face height (EMORI_FACE_HEIGHT_IDLE=1; default off), so
+# the learner's face stays in the camera and can be found again.
+_FACE_HELD_S = 1.0
+
+
+def gaze_after_lookup_enabled() -> bool:
+    return (os.environ.get("EMORI_GAZE_AFTER_LOOKUP", "") or "").strip() == "1"
+
+
+def face_height_idle_enabled() -> bool:
+    return (os.environ.get("EMORI_FACE_HEIGHT_IDLE", "") or "").strip() == "1"
+
+
 # Trajectory-shape guards for the directional detector, tunable on the robot
 # because only the physical head's settling time can settle them.  Defaults are
 # the measured ones: hold jitter ~0.001 rad, a settling head moves >=0.05 rad
@@ -1558,6 +1588,9 @@ class LiveDriver:
         # state transition. False until one says otherwise, which is also the right answer
         # for a robot with no add-on at all.
         self._gaze_requested = False
+        # Set at a session start (EMORI_GAZE_AFTER_LOOKUP): gaze waits until the greeting
+        # and the look-up have played, so the node's rest pose is the look-up.
+        self._gaze_arm_at: Optional[float] = None
         # What we last successfully told the ROBOT, as opposed to what we want. None
         # means "never acknowledged", so the first reconciler tick pushes both.
         self._pushed_gaze: Optional[bool] = None
@@ -1884,8 +1917,35 @@ class LiveDriver:
         """
 
         if getattr(self.tracker, "active", False):
-            return True
+            return self._lookup_done()
         return self._gaze_requested
+
+    def _lookup_done(self) -> bool:
+        """The session-start greeting and look-up have played (or waiting has gone on long
+        enough): gaze may arm now, and the node's rest pose will be the look-up."""
+
+        started = self._gaze_arm_at
+        if started is None:
+            return True
+        waited = time.monotonic() - started
+        busy = bool(getattr(self.player, "busy", False))
+        if waited < _GAZE_ARM_MIN_S or (busy and waited < _GAZE_ARM_MAX_S):
+            return False
+        self._gaze_arm_at = None
+        return True
+
+    def _arm_gaze_after_lookup(self) -> None:
+        """Push the gaze edge once the look-up has played. The 10 Hz reconciler would carry
+        it too, but only on a robot running the gesture sensor; this carries it on any."""
+
+        deadline = time.monotonic() + _GAZE_ARM_MAX_S + 1.0
+        while time.monotonic() < deadline:
+            if not getattr(self.tracker, "active", False):
+                return
+            if self._lookup_done():
+                break
+            time.sleep(0.1)
+        self.sync_robot_flags(gaze_only=True)
 
     def sync_robot_flags(self, *, force: bool = False, gaze_only: bool = False) -> None:
         """Push the two arbiter gates the robot node cannot compute for itself.
@@ -2060,6 +2120,9 @@ class LiveDriver:
             # Otherwise what is here was said between sessions, and belongs to neither.
             replaced_counts = self._plan_counts.take()
             self.tracker.start(info)
+            # Before anything can ask gaze_allowed() for this session (the reconciler runs
+            # on its own thread): the detector waits for the look-up below.
+            self._gaze_arm_at = time.monotonic() if gaze_after_lookup_enabled() else None
             motion_trace.set_session(info.session_id)
             self.translator = Translator(self._tcfg)
             self.engine = BehaviorEngine(self._bcfg)
@@ -2109,8 +2172,8 @@ class LiveDriver:
         # at the learner's waist. Separate submit, NOT drop_if_busy: it must land after
         # the greeting batch rather than be dropped by it, and it goes through
         # submit_legacy_motion like every other training motion so an add-on mode
-        # that owns the robot still suppresses it. Fixed pose on purpose: this is the
-        # demo look-up, there is no face tracking.
+        # that owns the robot still suppresses it. A fixed pose: it puts a standing
+        # learner's face in the camera, and face tracking takes over from it (below).
         self.submit_legacy_motion(
             [R.gaze_to(0.0, pitch_deg=attend_up_pitch_deg(), duration=0.6,
                        reason="look up at the person (session start)")]
@@ -2125,7 +2188,15 @@ class LiveDriver:
         # edge, and the answer it sends is True, because the replacement session is
         # already active. Turning the detector off and straight back on would have been
         # pure flag churn at the arbiter.
+        #
+        # With EMORI_GAZE_AFTER_LOOKUP=1 the gaze half of this sync answers False
+        # until the greeting and the look-up have played, and the thread below pushes the
+        # edge then: armed at the look-up, the node relaxes to face height after losing a
+        # face instead of to the pre-session pose.
         self.sync_robot_flags()
+        if self._gaze_arm_at is not None:
+            threading.Thread(target=self._arm_gaze_after_lookup, name="gaze-arm",
+                             daemon=True).start()
         self.touch()
         # Telemetry LAST, and outside the lock. Outside the lock because the driver
         # lock is on the path of every cycle, gesture and watchdog tick and holding
@@ -2404,7 +2475,7 @@ class LiveDriver:
             # A sentence that arrives while this runs takes the head from it straight away.
             generation = self.cue.generation
             self.submit_legacy_motion(
-                intents, drop_if_busy=True,
+                self._at_face_height(intents), drop_if_busy=True,
                 yields=((lambda: self.cue.generation != generation)
                         if self._motion_sync else None))
             return
@@ -2439,9 +2510,38 @@ class LiveDriver:
             self.counters["engagement_held_listening"] += 1
         if gaze is not None:
             self.submit_legacy_motion(
-                [R.neutral_gaze(duration=max(_HELD_GAZE_S, float(gaze.duration)),
-                                reason="neutral gaze (held while listening)")],
+                self._at_face_height(
+                    [R.neutral_gaze(duration=max(_HELD_GAZE_S, float(gaze.duration)),
+                                    reason="neutral gaze (held while listening)")]),
                 drop_if_busy=True)
+
+    def face_height_offset(self) -> float:
+        """Pitch to add to an absolute head pose in a session (EMORI_FACE_HEIGHT_IDLE): the
+        look-up while no face is held, else 0 (the node composes poses onto a held face)."""
+
+        if not face_height_idle_enabled() or not getattr(self.tracker, "active", False):
+            return 0.0
+        seen = self.last_face_seen_at
+        if seen is not None and time.monotonic() - seen < _FACE_HELD_S:
+            return 0.0
+        return attend_up_pitch_deg()
+
+    def _at_face_height(self, intents: list) -> list:
+        """The engagement lane's head poses (scan, lean-in, nods, neutral gaze), lifted to
+        face height while no face is held: authored around level, every cycle would lower
+        the camera to a standing learner's chest and the face tracker could not find them."""
+
+        offset = self.face_height_offset()
+        if not offset:
+            return intents
+        lifted = []
+        for intent in intents:
+            head = getattr(intent, "head", None)
+            if head is not None and getattr(intent, "kind", "") in ("goto", "look_at"):
+                intent = intent.model_copy(
+                    update={"head": head.model_copy(update={"pitch": head.pitch + offset})})
+            lifted.append(intent)
+        return lifted
 
     def _ceremony_motion(self, move: tuple, fallback: list, *, reason: str) -> list:
         """Greeting/farewell as one of Pollen's own recordings, when armed.
@@ -3107,19 +3207,38 @@ class IdleTicker:
             # 5-18 s, and an 18-degree scan in that gap reads as a robot that stopped
             # caring the moment they finished speaking.
             self.driver.submit_legacy_motion(
-                [R.attentive_breath(self._seq, reason="idle: listening")], drop_if_busy=True
+                [R.attentive_breath(self._seq, reason="idle: listening",
+                                    pitch_base=self._face_height())], drop_if_busy=True
             )
             return
         if self.attentive_while_starting and self._session_starting():
             # The same held, on-axis breath: the robot is about to talk to this person.
             self.driver.submit_legacy_motion(
-                [R.attentive_breath(self._seq, reason="idle: session starting")],
+                [R.attentive_breath(self._seq, reason="idle: session starting",
+                                    pitch_base=self._face_height())],
                 drop_if_busy=True,
             )
             return
         self.driver.submit_legacy_motion(
-            [R.look_around(self._seq, reason="idle: stay alive")], drop_if_busy=True
+            [R.look_around(self._seq, reason="idle: stay alive",
+                           pitch_base=self._face_height())], drop_if_busy=True
         )
+
+    def _face_height(self) -> float:
+        """The pitch an idle pose is authored around (EMORI_FACE_HEIGHT_IDLE).
+
+        In a session with no face held, the session's look-up: authored around level, a
+        breath or a scan lowers the camera to a standing learner's chest, and the face
+        tracker cannot find a face it cannot see. With a face held, 0: the node composes
+        the pose onto the face aim. Outside a session, 0 (the old poses)."""
+
+        driver = self.driver
+        if not face_height_idle_enabled() or not getattr(driver.tracker, "active", False):
+            return 0.0
+        seen = getattr(driver, "last_face_seen_at", None)
+        if seen is not None and time.monotonic() - seen < _FACE_HELD_S:
+            return 0.0
+        return attend_up_pitch_deg()
 
     def _ending(self) -> bool:
         """The frame acknowledged the end (``ending_at``, set only with EMORI_EARLY_SUMMARY)."""
