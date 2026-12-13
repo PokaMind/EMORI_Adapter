@@ -582,6 +582,39 @@ and the turn timings above (all robot 1's, all the defaults), a silent learner g
 spoken check-ins at about 12 s and 22 s of silence, the end at about 30 s, then the
 goodbye and summary.
 
+### `EMORI_SPOKEN_FEEDBACK`
+
+```text
+1 = the robot speaks the session's OWN feedback at the end, when Pokamind brings it
+(default; 0, false, no or off turns it off). Added 2026-12-13: the owner found the
+ending generic ("not something that is repeated ... real feedback at the end of the
+session"), because the summary above is picked from a fixed set of sentences.
+It acts only with EMORI_EARLY_SUMMARY, and only when the Pokamind frame says the
+feedback is coming: `fb: true` on its end progress, sent by a robot whose fleet record
+lists the kiosk tuning `feedback_v1` (every newly issued robot's). A robot without the
+tuning ends exactly as before, whatever this flag says.
+With it:
+  - On "received" the robot says its acknowledgement and a pre-rendered "one moment"
+    line ("Give me a moment while I look back over how it went." / "Dona'm un moment,
+    que repasso com ha anat.") instead of the fixed summary; the farewell plays as before.
+  - Pokamind condenses its written analysis of the session into two or three spoken
+    sentences (one thing that went well, one thing to try next time, a short thanks;
+    nothing camera-derived, no numbers) and the frame voices them in the robot's fixed
+    coaching voice (Gemini "Kore", never a character's), then sends the clips with its
+    completion as `feedback_audio`. The page takes them off the message before relaying
+    it (audio never reaches /api/cycle) and plays them after the "one moment" line.
+  - No clips, a junk clip, or no completion within 45 s of "received": the fixed
+    summary is said in their place, once. A `home` after "one moment" says it too.
+  - Counter end_received_feedback; the "end received" log line carries feedback=0|1.
+0 = the frame's `fb` is ignored: the fixed summary is said at "received" and the clips
+are not played (the completion answer says feedback: false).
+Measured 2026-12-13: the spoken version takes 0.5-0.9 s, each voiced sentence 3.5-6.6 s
+(voiced in parallel); Pokamind's end chain itself is about 12 s. Fresh Piper on the
+CM4 takes 8-11 s per sentence, which is why the frame voices it, not the robot.
+```
+
+Shipped in `.env.example` as `EMORI_SPOKEN_FEEDBACK=1`.
+
 ### `EMORI_SESSION_START_MS`, `EMORI_SESSION_START_S`
 
 ```text

@@ -1405,20 +1405,67 @@ _EARLY_SUMMARY_EDITS: tuple[tuple[str, str], ...] = (
      """let over=false;
 // EMORI_EARLY_SUMMARY: the ending, spoken ONCE, from pre-rendered sentences (cache_only, in
 // the summary's own language; a miss says the cached completion line instead).
-let endingSpoken=false, speechDone=true, leaving=null;
+let endingSpoken=false, speechDone=true, leaving=null, afterSpeech=null;
 function sayEnding(text,lang){ endingSpoken=true; speechDone=false;
   stopSpeech(); coverHold(false);
-  say(text,()=>{ speechDone=true; maybeLeave(); },null,
+  say(text,()=>{ endLineDone(); },null,
     {lang:lang||LANG,cached:true,miss:S.session_over}); }
-// The frame acknowledged the end: speak now, while Pokamind finalizes.
+// A line of the ending is over: whatever was waiting for it runs now (feedback_v1), then the
+// page may leave (maybeLeave does nothing while a new line is speaking).
+function endLineDone(){ speechDone=true; const f=afterSpeech; afterSpeech=null;
+  if(f){ try{ f(); }catch(e){} } maybeLeave(); }
+function whenSpoken(fn){ if(speechDone){ fn(); return; } afterSpeech=fn; }
+// The frame acknowledged the end: speak now, while Pokamind finalizes. With feedback_v1 the
+// line is "one moment", and the session's own feedback follows when the completion brings it.
 function onEnding(d){ if(over||endingSpoken) return;
-  sayEnding([d.ack,d.summary].filter(Boolean).join(' '),d.lang); }
+  fbWanted=d.feedback===true; fbFallback=(fbWanted&&d.fallback)||''; fbLang=d.lang||LANG;
+  sayEnding([d.ack,d.summary].filter(Boolean).join(' '),d.lang);
+  if(fbWanted) fbTimer=setTimeout(fbGiveUp,FB_WAIT_MS); }
+// feedback_v1 (Pokamind per-robot kiosk tuning): THIS session's own feedback. The frame voices
+// it in the robot's coaching voice and sends the clips with its completion (`feedback_audio`,
+// taken off before the relay: audio never goes to /api/cycle); they play after "one moment".
+// If none came, or no completion is here within FB_WAIT_MS of the end, the pre-rendered
+// summary is said in their place. Either way exactly once (fbSettled).
+const FB_WAIT_MS=45000, FB_TYPES={'audio/wav':1,'audio/mpeg':1};
+let fbWanted=false, fbAudio=null, fbFallback='', fbLang='', fbSettled=false, fbTimer=null;
+function takeFeedback(d){ try{
+  if(!d||d.type!=='pokamind_session_completed'||!('feedback_audio' in d)) return d;
+  const c=Object.assign({},d); delete c.feedback_audio;
+  const list=Array.isArray(d.feedback_audio)?d.feedback_audio:[];
+  const ok=list.filter(x=>x&&(x.audio instanceof ArrayBuffer)&&x.audio.byteLength>1000
+    &&FB_TYPES[x.type]).slice(0,3);
+  if(ok.length) fbAudio=ok;
+  return c; }catch(e){ return d; } }
+// One clip after another, each bounded by its own length (+1.5 s; 20 s until that is known).
+// A clip that will not play is skipped. `cb` once: all played, or the page silenced them.
+function playClips(clips,cb){ let i=0; const gen=__sayGen;
+  const step=()=>{ if(gen!==__sayGen||i>=clips.length){ cb(); return; }
+    const c=clips[i++]; let a=null, done=false, timer=null;
+    const end=()=>{ if(done) return; done=true; clearTimeout(timer);
+      try{ a.onended=null; a.onerror=null; a.onloadedmetadata=null; a.pause();
+        URL.revokeObjectURL(a.src); }catch(e){}
+      step(); };
+    try{ a=new Audio(URL.createObjectURL(new Blob([c.audio],{type:c.type}))); }
+    catch(e){ step(); return; }
+    __sayAudio.push(a); a.onended=end; a.onerror=end;
+    a.onloadedmetadata=()=>{ if(isFinite(a.duration)&&a.duration>0){ clearTimeout(timer);
+      timer=setTimeout(end,a.duration*1000+1500); } };
+    timer=setTimeout(end,20000);
+    try{ const pr=a.play(); if(pr&&pr.catch) pr.catch(end); }catch(e){ end(); } };
+  step(); }
+// After "one moment": the clips, else `line` (the summary). Once.
+function sayFeedback(clips,line,lang){ if(fbSettled) return; fbSettled=true; clearTimeout(fbTimer);
+  whenSpoken(()=>{
+    if(clips&&clips.length){ speechDone=false; coverHold(false); playClips(clips,endLineDone); }
+    else if(line){ sayEnding(line,lang); } }); }
+// No completion in time: the summary in place of the feedback (a late one is not played).
+function fbGiveUp(){ if(fbWanted&&!fbSettled) sayFeedback(null,fbFallback,fbLang); }
 // Leave once the session is over (completion or `home`) AND the ending has been said AND
-// the frame is retired, 600 ms after the last of them. The 30 s cap still bounds a line
-// that never calls back.
+// the frame is retired, 600 ms after the last of them. The cap (30 s; longer while the
+// feedback still has to be said) bounds a line that never calls back.
 function maybeLeave(){ if(leaving&&speechDone&&retired){ const go=leaving; leaving=null;
   setTimeout(go,600); } }
-function leaveWhenQuiet(go){ leaving=go; setTimeout(go,30000); maybeLeave(); }
+function leaveWhenQuiet(go,cap){ leaving=go; setTimeout(go,cap||30000); maybeLeave(); }
 // The Pokamind frame, once the session is over: unloaded, so it cannot re-mount and start
 // the next scenario's intro over the goodbye, nor hold the CPU the robot's voice needs.
 let frameDone=false, retired=false;
@@ -1440,10 +1487,17 @@ function frameFinished(){ frameDone=true; if(over) retireFrame(); }
     ("""  if(d&&d.summary){ say(d.summary, ()=>setTimeout(next,800)); setTimeout(next,30000); }
   else setTimeout(next,2500); }""",
      """  retireAfter(p);
-  if(!endingSpoken){ const line=(d&&(d.spoken_summary||d.summary))||'';
-    if(!line){ setTimeout(next,2500); return; }
-    sayEnding(line,d.lang); }
-  leaveWhenQuiet(next); }"""),
+  // feedback_v1: the clips the frame voiced, if the robot allows them (d.feedback).
+  const clips=(d&&d.feedback===true&&fbAudio)||null;
+  if(!endingSpoken){
+    // The 'received' answer never reached this page: nothing has been said yet.
+    if(clips){ endingSpoken=true; fbSettled=true; speechDone=false; stopSpeech(); coverHold(false);
+      playClips(clips,endLineDone); }
+    else { const line=(d&&(d.spoken_summary||d.summary))||'';
+      if(!line){ setTimeout(next,2500); return; }
+      sayEnding(line,d.lang); } }
+  else if(fbWanted){ sayFeedback(clips,(d&&d.spoken_summary)||fbFallback,(d&&d.lang)||fbLang); }
+  leaveWhenQuiet(next,(fbWanted||clips)?90000:30000); }"""),
     ("function goHome(why,line){ if(over) return; over=true; status.textContent=why;",
      "function goHome(why,line,h){ if(over) return; over=true; status.textContent=why;\n"
      "  retireFrame();"),
@@ -1456,7 +1510,10 @@ function frameFinished(){ frameDone=true; if(over) retireFrame(); }
   // finalized on its own (a frame that never answered) brings its summary along, and so
   // does one whose 'received' answer never reached this page (`h.spoken` is the server's
   // side only): it is said now rather than not at all.
-  if(endingSpoken){ leaveWhenQuiet(go); return; }
+  if(endingSpoken){
+    // feedback_v1: "one moment" was said and no completion came: the summary instead.
+    if(fbWanted&&!fbSettled) sayFeedback(null,(h&&h.summary)||fbFallback,(h&&h.lang)||fbLang);
+    leaveWhenQuiet(go,fbWanted?60000:30000); return; }
   if(!line&&h&&h.summary){ sayEnding([h.ack,h.summary].filter(Boolean).join(' '),h.lang);
     leaveWhenQuiet(go); return; }
   stopSpeech();
@@ -1466,7 +1523,7 @@ function frameFinished(){ frameDone=true; if(over) retireFrame(); }
      "    if(d&&d.completed){ finish(d,payload); return; }\n"
      "    if(d&&d.ending){ onEnding(d); return; }"),
     ("relay(d);\n      if(d.type==='pokamind_tts_ended' && !autoBegun){",
-     "relay(d);\n      if(isEndDone(d)) frameFinished();\n"
+     "relay(takeFeedback(d));\n      if(isEndDone(d)) frameFinished();\n"
      "      if(d.type==='pokamind_tts_ended' && !autoBegun){"),
     ("      else if(d.cmd==='home'){ goHome('session ended -> kiosk'); }",
      "      else if(d.cmd==='home'){ goHome('session ended -> kiosk',null,d); }"),

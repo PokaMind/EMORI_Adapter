@@ -2459,6 +2459,9 @@ def _build_app(overrides: dict | None = None):
                 # language); `summary` stays the stored text the email carries.
                 out["spoken_summary"] = stats.get("spoken_summary") or ""
                 out["lang"] = stats.get("lang") or "en"
+                # feedback_v1: whether the page may play the feedback the frame voiced
+                # (EMORI_SPOKEN_FEEDBACK, on unless 0); the audio itself never comes here.
+                out["feedback"] = bool(getattr(driver, "spoken_feedback", False))
             return out
         return {"ok": True, "relayed": t}
 

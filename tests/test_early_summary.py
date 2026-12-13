@@ -775,7 +775,8 @@ _REPLAY = r"""
 const fs=require('fs'), vm=require('vm');
 const script=fs.readFileSync(process.argv[2],'utf8');
 const spec=JSON.parse(fs.readFileSync(process.argv[3],'utf8'));
-const out={tts:[],plays:[],ends:[],frame:[],href:null,hrefAt:null,threw:[],cycles:[]};
+const out={tts:[],plays:[],ends:[],frame:[],href:null,hrefAt:null,threw:[],cycles:[],
+  completedBodies:[]};
 let now=0, seq=0; const timers=[];
 global.setTimeout=(fn,ms)=>{ const t={id:++seq,at:now+Math.max(0,+ms||0),fn,every:0};
   timers.push(t); return t.id; };
@@ -815,6 +816,7 @@ global.fetch=(url,opts)=>{ url=String(url); let body=null;
   try{ body=(opts&&opts.body)?JSON.parse(opts.body):null; }catch(e){}
   const path=url.split('?')[0];
   if(path==='/api/cycle'){ out.cycles.push({type:body&&body.type,at:now});
+    if(body&&body.type==='pokamind_session_completed') out.completedBodies.push(body);
     const key=(body&&body.type)+(body&&body.step?':'+body.step:'');
     const ans=(spec.cycle||{})[key]||{ok:true,relayed:body&&body.type};
     return resp(200,ans,{}); }
@@ -833,6 +835,15 @@ global.speechSynthesis={cancel(){},getVoices(){ return spec.voices?[{}]:[]; },
     setTimeout(()=>{ if(u.onend) u.onend(); },spec.audioMs||2000); }};
 global.SpeechSynthesisUtterance=function(t){ this.text=t; };
 global.URL={createObjectURL:(b)=>'blob:'+((b&&b.text)||''),revokeObjectURL(){}};
+// feedback_v1: a voiced clip is an ArrayBuffer carrying its tag into its Blob and blob: URL,
+// so its play is recorded by tag, as a /api/tts line is by its text. A step lists a clip as
+// {bytes, type, tag}; it is made an ArrayBuffer here, as the frame's postMessage delivers it.
+global.Blob=function(parts,opts){ this.type=(opts&&opts.type)||'';
+  this.text=(parts&&parts[0]&&parts[0].__tag)||''; };
+const withClips=(m)=>{ if(!m||!Array.isArray(m.feedback_audio)) return m;
+  return Object.assign({},m,{feedback_audio:m.feedback_audio.map(c=>{
+    if(!c||typeof c.bytes!=='number') return c;
+    const ab=new ArrayBuffer(c.bytes); ab.__tag=c.tag||''; return {audio:ab,type:c.type}; })}); };
 global.Audio=function(src){ const a=el(); a.src=String(src||''); a.paused=false;
   a.play=()=>{ out.plays.push({text:a.src.slice(5),at:now});
     setTimeout(()=>{ if(!a.paused&&a.onended){ out.ends.push({text:a.src.slice(5),at:now});
@@ -846,7 +857,7 @@ vm.runInThisContext(script);
   for(const step of spec.steps){
     if(typeof step==='number'){ await advance(step); continue; }
     for(const fn of (listeners['message']||[])){
-      try{ fn({data:step,origin:'https://app.pokamind.test'}); }
+      try{ fn({data:withClips(step),origin:'https://app.pokamind.test'}); }
       catch(e){ out.threw.push(String((e&&e.message)||e)); } }
     await flush(); }
   console.log(JSON.stringify(out));

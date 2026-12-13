@@ -1150,6 +1150,18 @@ _TIPS = {
 }
 
 
+def spoken_feedback_enabled() -> bool:
+    """``EMORI_SPOKEN_FEEDBACK`` (on unless 0/false/no/off): the robot speaks a session's own feedback.
+
+    It acts only when the Pokamind frame says the feedback is coming (``fb`` on its end
+    progress 'received', Pokamind per-robot kiosk tuning ``feedback_v1``), so a robot whose
+    fleet record does not list that tuning ends exactly as before whatever this says. 0 is
+    the robot-side off switch: the pre-rendered summary is said and the feedback is not played.
+    """
+
+    return flag_on_by_default("EMORI_SPOKEN_FEEDBACK")
+
+
 def early_summary_enabled() -> bool:
     """``EMORI_EARLY_SUMMARY=1``: the ending is spoken from pre-rendered sentences, early.
 
@@ -1290,6 +1302,15 @@ ENDING_ACK = {
         "ai": "Aquí s'acaba la conversa.",
     },
 }
+# feedback_v1 (Pokamind per-robot kiosk tuning; EMORI_SPOKEN_FEEDBACK, on unless 0): the frame
+# says its end chain brings THIS session's own feedback, already voiced. The robot then says this
+# line where it used to say the pre-rendered summary, and its page plays the feedback when the
+# completion arrives, about 15 s later (the summary is said in its place if it never does).
+# Pre-rendered with the rest of the ending, so it answers from the cache like the summary did.
+FEEDBACK_HOLD = {
+    "en": "Give me a moment while I look back over how it went.",
+    "ca": "Dona'm un moment, que repasso com ha anat.",
+}
 # The end reason the session page reports when the roleplay's character ended it. The
 # robot did not decide it, so it is deliberately NOT in _ROBOT_END_REASONS.
 AI_GOODBYE_REASON = "ai_goodbye"
@@ -1390,7 +1411,7 @@ def ending_lines(lang: Optional[str]) -> list[str]:
 
     code = _spoken_lang(lang)
     return list(dict.fromkeys([*ENDING_ACK[code].values(), ENDING_CANCEL[code],
-                               *summary_lines(code)]))
+                               FEEDBACK_HOLD[code], *summary_lines(code)]))
 
 
 class SessionTracker:
@@ -1757,6 +1778,8 @@ class LiveDriver:
         # pokamind_* message the page relayed, the clock an unacknowledged end's grace
         # runs on. None of them is ever set with the flag off.
         self.early_summary = early_summary_enabled()
+        # EMORI_SPOKEN_FEEDBACK (on unless 0): honour the frame's ``fb`` (feedback_v1).
+        self.spoken_feedback = spoken_feedback_enabled()
         self.ending_at: Optional[float] = None
         self.end_acked_at: Optional[float] = None
         self.frame_seen_at: Optional[float] = None
@@ -2758,6 +2781,10 @@ class LiveDriver:
                                gesture=self._gesture_end_wanted)
             preview = self.tracker.preview()
             lang = preview["lang"]
+            # feedback_v1: the frame brings this session's own feedback (a boolean, never text).
+            feedback = bool(self.spoken_feedback and stamped.get("fb") is True)
+            if feedback:
+                self.counters["end_received_feedback"] += 1
             self._farewell_done = True
             # The farewell owns the head from here. The frame does not stop its player when
             # it posts 'received', so the tts_ended of a sentence still playing must not
@@ -2772,7 +2799,13 @@ class LiveDriver:
             FAREWELL_MOVE, R.farewell_gesture(reason="farewell (end received)"),
             reason="farewell (end received)"))
         self.touch()
-        log.warning("end received: ending now kind=%s", kind)
+        log.warning("end received: ending now kind=%s feedback=%d", kind, int(feedback))
+        if feedback:
+            # "One moment" now; the page plays the feedback the completion brings, and says
+            # `fallback` (the pre-rendered summary) in its place if that never comes.
+            return {"ok": True, "ending": True, "ack": ending_ack(lang, kind),
+                    "summary": FEEDBACK_HOLD[_spoken_lang(lang)], "lang": lang,
+                    "feedback": True, "fallback": preview["spoken_summary"]}
         return {"ok": True, "ending": True, "ack": ending_ack(lang, kind),
                 "summary": preview["spoken_summary"], "lang": lang}
 
