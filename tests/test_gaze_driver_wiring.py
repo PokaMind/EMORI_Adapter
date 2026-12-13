@@ -14,8 +14,24 @@ need it. There is an explicit row for it below.
 
 from __future__ import annotations
 
-from emori_adapter.hostapp.driver import LiveDriver, SessionInfo
+import pytest
+
+from emori_adapter.hostapp.driver import (
+    LiveDriver,
+    SessionInfo,
+    face_height_idle_enabled,
+    gaze_after_lookup_enabled,
+)
 from emori_adapter.robot.client import DryRunRobotClient
+
+
+@pytest.fixture(autouse=True)
+def _arm_at_session_start(monkeypatch):
+    # EMORI_GAZE_AFTER_LOOKUP and EMORI_FACE_HEIGHT_IDLE are on by default (robot 1's
+    # settings). Most rows here pin the arm-at-start path they were written for; the
+    # rows for the two flags turn them on themselves.
+    monkeypatch.setenv("EMORI_GAZE_AFTER_LOOKUP", "0")
+    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "0")
 
 
 class _Player:
@@ -329,6 +345,18 @@ def test_a_preempting_session_does_not_flap_the_detector_off_and_on():
 
 
 # --- EMORI_GAZE_AFTER_LOOKUP: arm at the look-up, so the node relaxes to face height ---
+
+
+@pytest.mark.parametrize("value, expected", [(None, True), ("1", True), ("0", False),
+                                             ("false", False), ("off", False)])
+def test_both_face_flags_are_on_unless_turned_off(monkeypatch, value, expected):
+    for name in ("EMORI_GAZE_AFTER_LOOKUP", "EMORI_FACE_HEIGHT_IDLE"):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert gaze_after_lookup_enabled() is expected
+    assert face_height_idle_enabled() is expected
 
 
 def _wait_for(predicate, timeout: float = 2.0) -> bool:

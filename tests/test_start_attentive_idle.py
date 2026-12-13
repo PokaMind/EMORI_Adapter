@@ -14,8 +14,17 @@ import time
 from collections import Counter
 from types import SimpleNamespace
 
+import pytest
+
 from emori_adapter.hostapp.driver import IdleTicker
 from emori_adapter.hostapp.watchdog import ConversationWatchdog
+
+
+@pytest.fixture(autouse=True)
+def _poses_at_the_neutral_height(monkeypatch):
+    # EMORI_FACE_HEIGHT_IDLE is on by default (robot 1's setting) and lifts every idle
+    # pose by the same offset; tests/test_idle_listening.py covers that lift.
+    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "0")
 
 
 class _FakeDriver:

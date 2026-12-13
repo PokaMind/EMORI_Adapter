@@ -1791,10 +1791,11 @@ past its 1.5 s anchor), the robot player lifts EVERY head pose it sends to the s
 face stays in the camera and is found again; authored around level, any of them put a
 standing learner's face out of view for as long as it held (15-30 s in the live roleplay).
 With a face held they stay relative to it (the node composes them onto the face aim). The
-recorded Pollen moves cannot be lifted. Both default off (0); on for robot 1. Take a restart.
+recorded Pollen moves cannot be lifted. Both on by default since 2026-12-13, when the owner made
+robot 1's settings every robot's; 0, false, no or off turns each off. Take a restart.
 ```
 
-Shipped in `.env.example` as `#EMORI_GAZE_AFTER_LOOKUP=0` and `#EMORI_FACE_HEIGHT_IDLE=0`.
+Shipped in `.env.example` as `#EMORI_GAZE_AFTER_LOOKUP=1` and `#EMORI_FACE_HEIGHT_IDLE=1` (commented out: the code default applies).
 
 ### `EMORI_GAZE`
 

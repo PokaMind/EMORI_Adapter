@@ -166,13 +166,14 @@ def attend_up_pitch_deg() -> float:
 # start_session queued its moves, that was the pose from BEFORE the greeting, so the first
 # lost face walked the head back down to a standing learner's waist, where the face never
 # came back into view. EMORI_GAZE_AFTER_LOOKUP=1: arm only once those moves have played,
-# so the look-up is what it relaxes to. Default off (the old order); on for robot 1.
+# so the look-up is what it relaxes to. On by default since 2026-12-13 (robot 1's setting);
+# 0 restores the old order.
 _GAZE_ARM_MIN_S = 0.3   # the queued greeting has registered as a busy player
 _GAZE_ARM_MAX_S = 8.0   # a player still busy by then (an early sentence) arms anyway
 # A face the node selected within this long is "held": the node composes every other
 # author's head pose onto the face aim for anchor_ttl_s (1.5 s) after its last aim, so idle
 # and engagement poses stay neutral-relative until that has surely run out. Otherwise they
-# are authored at face height (EMORI_FACE_HEIGHT_IDLE=1; default off), so the learner's face
+# are authored at face height (EMORI_FACE_HEIGHT_IDLE; on by default), so the learner's face
 # stays in the camera and can be found again. 1.0 s was inside the node's 1.5 s: a lifted
 # pose landed on a still-live aim and the head reached -28..-31 deg pitch (live roleplay,
 # robot 1, 2026-12-13), and the big snaps out of it set off barge-in.
@@ -192,12 +193,24 @@ def head_fast_dps() -> float:
     return value if 5.0 <= value <= 500.0 else _HEAD_FAST_DPS_DEFAULT
 
 
+_FLAG_OFF_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+def flag_on_by_default(name: str) -> bool:
+    """A flag that is ON unless it is set to 0, false, no or off.
+
+    Robot 1's settings, made every robot's on 2026-12-13 (docs/configuration.md).
+    """
+
+    return (os.environ.get(name, "") or "").strip().lower() not in _FLAG_OFF_VALUES
+
+
 def gaze_after_lookup_enabled() -> bool:
-    return (os.environ.get("EMORI_GAZE_AFTER_LOOKUP", "") or "").strip() == "1"
+    return flag_on_by_default("EMORI_GAZE_AFTER_LOOKUP")
 
 
 def face_height_idle_enabled() -> bool:
-    return (os.environ.get("EMORI_FACE_HEIGHT_IDLE", "") or "").strip() == "1"
+    return flag_on_by_default("EMORI_FACE_HEIGHT_IDLE")
 
 
 # Trajectory-shape guards for the directional detector, tunable on the robot
@@ -269,18 +282,6 @@ def push_turn_gesture_mode() -> bool:
     """
 
     return os.environ.get("EMORI_GESTURE_MODE", "back_drive").strip().lower() == "push_turn"
-
-
-_FLAG_OFF_VALUES = frozenset({"0", "false", "no", "off"})
-
-
-def flag_on_by_default(name: str) -> bool:
-    """A flag that is ON unless it is set to 0, false, no or off.
-
-    Robot 1's settings, made every robot's on 2026-12-13 (docs/configuration.md).
-    """
-
-    return (os.environ.get(name, "") or "").strip().lower() not in _FLAG_OFF_VALUES
 
 
 def gesture_back_v2() -> bool:
@@ -1747,7 +1748,7 @@ class LiveDriver:
         # its stats). A completion that lands AFTER the local finalize is matched to it
         # and salvaged instead of thrown away -- see on_completed. Cleared on start.
         self._last_finalized: Optional[tuple[str, float, float, dict]] = None
-        # EMORI_EARLY_SUMMARY (off by default; read once, like every other knob here). With
+        # EMORI_EARLY_SUMMARY (on by default; read once, like every other knob here). With
         # it on, the ending starts when the frame ACKNOWLEDGES the end (its
         # pokamind_session_end_progress step 'received'), not when the results arrive:
         # the farewell plays and the page speaks an ack and the summary while Pokamind
