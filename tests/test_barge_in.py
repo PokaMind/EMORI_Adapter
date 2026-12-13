@@ -98,8 +98,9 @@ def test_at_speaker_75_it_stops_nearly_every_interruption_and_no_backchannel():
     assert sum(r["interruptions"] for r in runs) == 20
     # 0.9 s / 0.5 s of speech / 0.5 s gaps: every interruption, including the 1.8 s one with
     # word pauses that the old 0.33 s gap broke in both runs. The front gate needs speech
-    # energy in a beam within 12 deg ahead (a laptop voice, quieter than a person at 1 m and
-    # not quite on the axis): a little later than the wide gate's 1.25 s median, never a miss.
+    # energy in a beam ahead and the voice within 12 deg (a laptop voice, quieter than a
+    # person at 1 m and not quite on the axis): a little later than the wide gate's 1.25 s
+    # median, never a miss.
     assert stopped == 20
     assert statistics.median(latencies) <= 1.4
     assert max(latencies) <= 3.1
@@ -229,10 +230,12 @@ def test_what_counts_as_near_speech():
     assert not d.near_speech(None)
     # A beam is judged at its OWN azimuth: the energy of a beam at the side never counts,
     # whatever the overall direction says (robot 1: a voice at 90 deg read ~55 deg overall).
-    assert d.near_speech(_beams(5.0e5, 0.0, az0=FRONT + math.radians(11), flag=True))
-    assert not d.near_speech(_beams(5.0e5, 0.0, az0=FRONT + math.radians(13), flag=True))
-    # A phone talking 15 deg beside the learner (live, 2026-12-13): not the learner.
-    assert not d.near_speech(_beams(1.5e6, 0.0, az0=FRONT + math.radians(15), flag=True))
+    assert d.near_speech(_beams(5.0e5, 0.0, az0=FRONT + math.radians(29), flag=True))
+    assert not d.near_speech(_beams(5.0e5, 0.0, az0=FRONT + math.radians(31), flag=True))
+    # The dominant voice must come from where the face is (within 12 deg): a phone talking
+    # 15 deg beside the learner (live, 2026-12-13) is not the learner, whatever the beams say.
+    assert d.near_speech(_beams(1.5e6, 0.0, flag=True, angle=FRONT + math.radians(11)))
+    assert not d.near_speech(_beams(1.5e6, 0.0, flag=True, angle=FRONT + math.radians(15)))
     assert not d.near_speech(_beams(0.0, 9.0e5, flag=True, angle=FRONT))   # side beam loud
     # No azimuth read: the overall direction stands in for both beams.
     assert d.near_speech(ChipReading(FRONT, True, (5.0e5, 0.0), None))

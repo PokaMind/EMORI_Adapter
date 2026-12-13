@@ -196,13 +196,16 @@ class BargeConfig:
     gate: str = "front"
     beam_energy: float = 3.0e5          # a front beam's speech energy that counts on its own
     beam_flag_energy: float = 1.0e4     # ...and with the chip's speech flag on
-    # That beam's azimuth within this of the head's front. The head centres the face it
-    # tracks, so the learner sits at ~0 deg; 30 deg let a phone talking 12-22 deg to the side
-    # of the learner stop the robot while their face was in view (live roleplay, robot 1,
-    # 2026-12-13: 4 stops). 12 deg kept every real interruption in every recording (both
-    # direction benches, the laptop replays 20/20, the live ones) and none of those 4; 10 deg
-    # began to lose real ones (17/20). Closer than that, a voice is the learner's to the chip.
-    beam_deg: float = 12.0
+    beam_deg: float = 30.0              # that beam's azimuth within this of the head's front
+    # ...AND the chip's overall direction (DOA_VALUE_RADIANS, the dominant voice) within this
+    # of the head's front. The head centres the face it tracks, so the learner sits at ~0 deg:
+    # live roleplay, robot 1, 2026-12-13, the owner read 88-90 deg (90 = ahead) and a phone
+    # talking beside them 102-126 deg. The beams alone (within 30 deg) let that phone stop the
+    # robot 4 times with the owner's face in view; beams within 12 deg refused the owner
+    # (their beam wandered to 75-78 and 102 while the overall direction stayed on them).
+    # Overall direction 12 deg + beams 30 deg: every real interruption in every recording, 3
+    # of the 4 phone stops gone; 10 deg began to lose real ones (17/20).
+    doa_deg: float = 12.0
     energy_threshold: float = 1.0e5     # "wide": beam 0/1 speech energy that counts as speech
     sector_deg: float = 60.0            # "wide": accept speech within this many degrees of front
     # Only a person the robot can SEE looking at it may stop it (owner, 2026-12-13): "if the
@@ -252,6 +255,7 @@ class BargeConfig:
             beam_flag_energy=_env_float("EMORI_BARGE_BEAM_FLAG_ENERGY", d.beam_flag_energy,
                                         0.0, 1.0e9),
             beam_deg=_env_float("EMORI_BARGE_BEAM_DEG", d.beam_deg, 5.0, 90.0),
+            doa_deg=_env_float("EMORI_BARGE_DOA_DEG", d.doa_deg, 0.0, 90.0),
             energy_threshold=_env_float("EMORI_BARGE_ENERGY", d.energy_threshold, 1.0, 1.0e9),
             sector_deg=_env_float("EMORI_BARGE_SECTOR_DEG", d.sector_deg, 5.0, 90.0),
             face_window_s=_env_float("EMORI_BARGE_FACE_S", d.face_window_s, 0.0, 60.0),
@@ -406,6 +410,9 @@ class BargeDetector:
 
         if reading.energies is None:
             return False
+        if (self.config.doa_deg > 0
+                and abs(math.degrees(reading.angle - FRONT_RAD)) > self.config.doa_deg):
+            return False                     # the dominant voice is not where the face is
         azimuths = reading.azimuths if reading.azimuths is not None else (reading.angle,) * 2
         if moving:
             floor = self.config.motion_flag_energy
@@ -749,7 +756,8 @@ class BargeWatcher:
         self._thread.start()
         c = self.config
         where = (f"front beam (> {c.beam_energy:.0f}, {c.beam_flag_energy:.0f} with the flag, "
-                 f"within +-{c.beam_deg:.0f} deg)" if c.gate == GATE_FRONT
+                 f"within +-{c.beam_deg:.0f} deg, voice within +-{c.doa_deg:.0f} deg)"
+                 if c.gate == GATE_FRONT
                  else f"wide (flag or > {c.energy_threshold:.0f}, sector +-{c.sector_deg:.0f} deg)")
         log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f, "
                     "stop after %.2f s of speech (gaps <= %.2f s), gate %s, face %.1f s%s "

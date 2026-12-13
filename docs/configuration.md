@@ -1165,7 +1165,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1222,8 +1222,8 @@ off (default), observe (decide and log "would duck / would stop", touch nothing,
 unchanged) or on. Needs the voice link. At hub stop the voice goes back to full volume, and a
 duck a crashed run left behind is undone at the next start in every mode. `/api/status`
 reports it under `barge_in` (with `face_blocked`). Takes a restart. Defaults: front, 3e5, 1e4,
-12 deg (30 let a phone 12-22 deg beside the learner stop the robot while their face was in
-view; 12 kept every real interruption recorded), 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech,
+30 deg, voice within 12 deg (EMORI_BARGE_DOA_DEG: the chip's overall direction, which held
+the learner at 88-90 while a phone beside them read 102-126), 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech,
 0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
 ```
 
