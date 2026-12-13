@@ -178,7 +178,7 @@ def test_the_wide_gate_stopped_for_voices_not_facing_the_robot():
 def test_a_voice_behind_the_robot_is_told_apart_only_by_the_face():
     # Run b: the head looked up first, so the face tracker held the owner while they faced it.
     expect = _expect("owner_directions_b")
-    with_face = _direction_stops("owner_directions_b", BargeConfig())
+    with_face = _direction_stops("owner_directions_b", BargeConfig(face_window_s=3.0))
     for trial in ("s01_front_face", "s07_front_face"):
         assert with_face[trial] >= 1
     for trial, n in with_face.items():
@@ -327,26 +327,31 @@ def test_the_voice_ending_while_ducked_releases():
     assert d.feed(1.0, None, False) == RELEASE
 
 
-def test_a_recent_face_is_needed_and_a_missing_signal_never_blocks():
-    # The front beam cannot tell front from back; nobody behind the robot shows it a face.
+def test_no_face_is_needed_by_default():
+    # Live roleplay 2026-12-13: the robot's recorded moves pulled the head off the learner's
+    # face for 6-50 s, and a face window refused every real interruption in that time.
     d = BargeDetector(BargeConfig())
-    assert d.config.face_window_s == 3.0
+    assert d.config.face_window_s == 0.0
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
+    assert STOP in actions
+
+
+def test_a_face_window_when_set_needs_a_recent_face_and_a_missing_signal_never_blocks():
+    # The front beam cannot tell front from back; nobody behind the robot shows it a face.
+    d = BargeDetector(BargeConfig(face_window_s=3.0))
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
     assert actions == [None] * 20
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=3.0))
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=2.5)
     assert STOP in actions
     # No face seen at all this session (camera off, nobody found): the beam alone decides.
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=3.0))
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=None)
-    assert STOP in actions
-    d = BargeDetector(BargeConfig(face_window_s=0.0))
-    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
     assert STOP in actions
 
 
 def test_an_interruption_refused_for_a_stale_face_is_counted_once_per_run():
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=3.0))
     actions, t = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
     assert actions == [None] * 20 and d.face_blocks == 1
     _, t = _feed(d, t, [_quiet()] * 3, face_age=30.0)
@@ -355,7 +360,7 @@ def test_an_interruption_refused_for_a_stale_face_is_counted_once_per_run():
 
 
 def test_the_watcher_logs_an_interruption_the_face_check_refused(caplog):
-    w, state, chip, ducker = _watcher(face_age=lambda: 12.0)
+    w, state, chip, ducker = _watcher(face_age=lambda: 12.0, config=BargeConfig(face_window_s=3.0))
     caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
     chip.reading = _near()
     _ticks(w, 0.0, 20)
@@ -364,6 +369,64 @@ def test_the_watcher_logs_an_interruption_the_face_check_refused(caplog):
     assert w.status()["face_blocked"] == 1
     lines = [r.getMessage() for r in caplog.records if "no face for" in r.getMessage()]
     assert lines == ["[BARGE] speech ahead (direction 90 deg) but no face for 12.0 s: not ducking"]
+
+
+def _motor_noise(n: int, flagged=(3, 9)) -> list:
+    """Live roleplay 2026-12-13, 10:30:48: a recorded move snapping the head out of a
+    face-tracked -28 deg pitch. Strong energy in a beam ahead, the flag on in 2 of 16 reads."""
+    return [ChipReading(FRONT, i in flagged, (0.0, 2.0e6),
+                        (FRONT + 0.7, FRONT - math.radians(10))) for i in range(n)]
+
+
+def test_motor_noise_while_the_head_moves_fast_never_stops_the_robot():
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed_moving(d, 0.0, _motor_noise(20), motion_age=0.1)
+    assert DUCK not in actions and STOP not in actions
+    # The same reads with the head still: the strong beam alone used to stop the robot.
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed_moving(d, 0.0, _motor_noise(20), motion_age=None)
+    assert STOP in actions
+
+
+def test_a_voice_while_the_head_moves_fast_still_stops_the_robot():
+    voice = [ChipReading(FRONT, True, (5.0e5, 0.0), (FRONT, FRONT - 1.0))] * 20
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed_moving(d, 0.0, voice, motion_age=0.0)
+    assert STOP in actions
+    # ...but the flag over too little energy does not, while moving.
+    weak = [ChipReading(FRONT, True, (5.0e4, 0.0), (FRONT, FRONT - 1.0))] * 20
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed_moving(d, 0.0, weak, motion_age=0.0)
+    assert STOP not in actions
+
+
+def test_the_guard_lets_go_once_the_head_has_been_still_for_the_hold():
+    d = BargeDetector(BargeConfig())
+    assert d.near_speech(_beams(4.0e5, 0.0), moving=False)
+    assert not d.near_speech(_beams(4.0e5, 0.0), moving=True)
+    d.feed(0.0, _beams(4.0e5, 0.0), True, None, motion_age=0.4)
+    assert d.moving is True
+    d.feed(0.1, _beams(4.0e5, 0.0), True, None, motion_age=0.6)
+    assert d.moving is False
+
+
+def _feed_moving(detector, start, readings, *, motion_age, step=0.055):
+    actions, t = [], start
+    for reading in readings:
+        actions.append(detector.feed(t, reading, True, None, motion_age=motion_age))
+        t += step
+    return actions, t
+
+
+def test_the_watcher_passes_the_heads_motion_to_the_decision():
+    w, state, chip, ducker = _watcher(self_motion=lambda: 0.05)
+    chip.reading = _motor_noise(1, flagged=())[0]
+    _ticks(w, 0.0, 20)
+    assert state.stops == 0 and not any(e.startswith("duck") for e in ducker.events)
+    w2, state2, chip2, _d2 = _watcher(self_motion=lambda: None)
+    chip2.reading = _motor_noise(1, flagged=())[0]
+    _ticks(w2, 0.0, 20)
+    assert state2.stops == 1
 
 
 def test_a_robot_that_hears_itself_switches_barge_in_off_for_the_session():
@@ -532,8 +595,8 @@ def _watcher(mode=ON, page_can_stop=True, **kw):
     chip, ducker = _Chip(), _Ducker()
     w = BargeWatcher(mode, session_live=lambda: state.live, robot_speaking=lambda: state.voice,
                      send_stop=kw.pop("send_stop", send_stop), drop_stop=drop_stop,
-                     face_age=kw.pop("face_age", lambda: 1.0), config=BargeConfig(), chip=chip,
-                     ducker=ducker, **kw)
+                     face_age=kw.pop("face_age", lambda: 1.0),
+                     config=kw.pop("config", BargeConfig()), chip=chip, ducker=ducker, **kw)
     if page_can_stop:
         w.on_page_stage("caps", {"type": "pokamind_emori_dbg", "stage": "caps", "endAck": 1,
                                  "reprompt": 1, "barge": 1})
@@ -816,8 +879,8 @@ def test_each_duck_is_logged_with_its_reads_numbers_only(caplog):
     assert " face=1.0 " in lines[0]
     reads = lines[0].split(" ", 6)[6].split()
     assert len(reads) >= 17
-    # +t/angle/flag/beam0/beam1/az0/az1/near
-    assert all(len(r.split("/")) == 8 for r in reads)
+    # +t/angle/flag/beam0/beam1/az0/az1/near/moving
+    assert all(len(r.split("/")) == 9 for r in reads)
     # a backchannel: logged as a release
     w2, _s2, chip2, _d2 = _watcher()
     caplog.clear()

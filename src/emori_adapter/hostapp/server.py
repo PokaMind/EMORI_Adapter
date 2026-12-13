@@ -968,11 +968,17 @@ def _build_barge(driver, voice_link, face_age):
         if not driver.enqueue_cmd_if_empty(BARGE_CMD):
             log.warning("[BARGE] stop not queued: another verb is waiting for the page")
 
+    def self_motion():
+        # How long since the head last moved fast (driver.py note_head_pose); None when the
+        # robot reports no head pose. The array sits in the head, next to its motors.
+        age = getattr(driver, "head_motion_age", None)
+        return age() if callable(age) else None
+
     return BargeWatcher(mode, session_live=session_live,
                         robot_speaking=lambda: voice_link.active,
                         send_stop=send_stop,
                         drop_stop=lambda: driver.pop_cmd(only=only_barge),
-                        face_age=face_age)
+                        face_age=face_age, self_motion=self_motion)
 
 
 def _default_fiware_factory(info: SessionInfo):

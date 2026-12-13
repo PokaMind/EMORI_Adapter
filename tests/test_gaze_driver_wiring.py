@@ -420,3 +420,40 @@ def test_with_no_face_held_the_engagement_poses_are_lifted_to_face_height(monkey
     monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "0")
     driver.last_face_seen_at = None
     assert driver._at_face_height([scan])[0] is scan          # noqa: SLF001
+
+
+# --- the head's own motion and the node's face age (barge-in, face-height lift) ----------
+
+
+def _pose_state(yaw_deg=0.0, pitch_deg=0.0, face_seen_s=None):
+    import math as _m
+
+    return {"head_pose": {"roll": 0.0, "pitch": _m.radians(pitch_deg), "yaw": _m.radians(yaw_deg)},
+            "motion": {"face_seen_s": face_seen_s}}
+
+
+def test_a_fast_head_move_is_noted_and_a_gentle_one_is_not(monkeypatch):
+    import time as _time
+
+    driver = _driver()
+    driver.note_head_pose(_pose_state(pitch_deg=0.0))
+    _time.sleep(0.1)
+    driver.note_head_pose(_pose_state(pitch_deg=1.0))      # ~10 deg/s: a talking beat
+    assert driver.head_motion_age() is None
+    _time.sleep(0.1)
+    driver.note_head_pose(_pose_state(pitch_deg=-8.0))     # ~90 deg/s: a recorded move
+    assert driver.head_motion_age() is not None and driver.head_motion_age() < 0.2
+
+
+def test_the_face_height_lift_waits_until_the_nodes_face_aim_has_surely_expired(monkeypatch):
+    from emori_adapter.hostapp.driver import attend_up_pitch_deg
+
+    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "1")
+    driver = _driver()
+    driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
+    # The node last aimed at a face 1.2 s ago: it still composes poses onto that aim
+    # (anchor_ttl 1.5 s), so a lifted pose would stack on it.
+    driver.note_head_pose(_pose_state(face_seen_s=1.2))
+    assert driver.face_height_offset() == 0.0
+    driver.note_head_pose(_pose_state(face_seen_s=2.5))
+    assert driver.face_height_offset() == attend_up_pitch_deg()

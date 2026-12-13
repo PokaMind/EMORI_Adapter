@@ -1165,7 +1165,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1174,17 +1174,22 @@ near-end speech flag, the speech energy of its two focused beams and where each 
 the robot's voice plays. The array sits in the head and turns with it.
 Only a person talking TO the robot counts. GATE front (default): a read hears them when one of
 the two beams points ahead of the head (its own azimuth within BEAM_DEG) and carries speech
-energy over BEAM_FLAG_ENERGY with the chip's speech flag on, or over BEAM_ENERGY on its own;
-and, once the face tracker has seen a face this session, that face was seen in the last FACE_S
-seconds. The head follows the learner's face (with EMORI_GAZE_AFTER_LOOKUP and
-EMORI_FACE_HEIGHT_IDLE), so "ahead" is the person the robot looks at. Owner's direction bench,
+energy over BEAM_FLAG_ENERGY with the chip's speech flag on, or over BEAM_ENERGY on its own.
+The head follows the learner's face (with EMORI_GAZE_AFTER_LOOKUP and EMORI_FACE_HEIGHT_IDLE),
+so "ahead" is the person the robot looks at. While the head moves faster than
+EMORI_HEAD_FAST_DPS deg/s (measured from the head pose at 10 Hz; within MOTION_HOLD_S of it), a
+read counts only with the speech flag on AND a front beam over MOTION_FLAG_ENERGY: live roleplay
+2026-12-13, three stops with nobody speaking, all on big head snaps, their reads flagged in only
+1-3 of 10-16; robot-only bench of every roleplay move with the robot talking: 0 near reads.
+FACE_S > 0 also needs, once the face tracker has seen a face this session, a face in the last
+FACE_S seconds; off by default because the robot's recorded moves pulled the head off the
+learner's face for 6-50 s in that roleplay and a 3 s window refused every real interruption. Owner's direction bench,
 robot 1, 2026-12-13, robot talking at 0.75 and the owner talking over it from 16 places: every
 interruption made facing the robot from the front stopped it; back turned, sideways, at either
 side, behind, 3 m away, short words and phone music never did (wide: 13 false stops). The beam
 cannot tell front from back (a voice right behind the robot stopped it 3 times without the face
-check). A person at 45 deg is heard once the head has turned to them; a face the tracker
-cannot see blocks nothing it never saw, but a face it lost blocks: logged as
-"[BARGE] speech ahead ... but no face for N s".
+check). A person at 45 deg is heard once the head has turned to them. With FACE_S, a face the
+tracker lost blocks: logged as "[BARGE] speech ahead ... but no face for N s".
 GATE wide: the 2026-12-11 rule, the flag OR beam energy over ENERGY with the chip's overall
 direction within SECTOR_DEG. That direction only reads about +-58 deg (45 deg and 90 deg both
 read ~55, behind reads as front), so its sector let nearly anything through.
@@ -1205,15 +1210,16 @@ after STOP_GRACE_S if the page said nothing. Never during the spoken goodbye and
 add-on mode. If over 30% of the chip reads taken while the robot speaks hear speech (judged
 once 10 s have been read), barge-in stays off for the rest of that session.
 Every dip is logged when it ends as one line `[BARGE] episode stop|release near_rate= reads=
-face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near (energies in thousands, angles
-in degrees with 90 ahead, t from the first speech read; a few reads before the dip included).
+face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving (energies in thousands,
+angles in degrees with 90 ahead, moving 1 under the self-motion guard, t from the first speech
+read; a few reads before the dip included).
 Numbers only, never audio.
 off (default), observe (decide and log "would duck / would stop", touch nothing, volume
 unchanged) or on. Needs the voice link. At hub stop the voice goes back to full volume, and a
 duck a crashed run left behind is undone at the next start in every mode. `/api/status`
 reports it under `barge_in` (with `face_blocked`). Takes a restart. Defaults: front, 3e5, 1e4,
-30 deg, 3 s, voice 0.75, 0.9 s, 0.5 s of speech, 0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s,
-emori_voice.output.
+30 deg, 0 (no face needed), 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech, 0.5 s
+gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
 ```
 
 Shipped in `.env.example` as `#EMORI_BARGE_IN=off` (the tuning values commented out with their defaults).

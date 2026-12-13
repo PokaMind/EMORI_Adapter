@@ -170,10 +170,26 @@ def attend_up_pitch_deg() -> float:
 _GAZE_ARM_MIN_S = 0.3   # the queued greeting has registered as a busy player
 _GAZE_ARM_MAX_S = 8.0   # a player still busy by then (an early sentence) arms anyway
 # A face the node selected within this long is "held": the node composes every other
-# author's head pose onto the face aim, so idle and engagement poses stay neutral-relative.
-# Otherwise they are authored at face height (EMORI_FACE_HEIGHT_IDLE=1; default off), so
-# the learner's face stays in the camera and can be found again.
-_FACE_HELD_S = 1.0
+# author's head pose onto the face aim for anchor_ttl_s (1.5 s) after its last aim, so idle
+# and engagement poses stay neutral-relative until that has surely run out. Otherwise they
+# are authored at face height (EMORI_FACE_HEIGHT_IDLE=1; default off), so the learner's face
+# stays in the camera and can be found again. 1.0 s was inside the node's 1.5 s: a lifted
+# pose landed on a still-live aim and the head reached -28..-31 deg pitch (live roleplay,
+# robot 1, 2026-12-13), and the big snaps out of it set off barge-in.
+_FACE_HELD_S = 2.0
+# Head speed (deg/s, measured from the gesture sensor's 10 Hz pose reads) above which the
+# robot's own motion is loud enough to matter to barge-in: talking beats stay under it
+# (p90 25 deg/s on robot 1), the recorded emotion moves and big cue moves go over it.
+_HEAD_FAST_DPS_DEFAULT = 30.0
+
+
+def head_fast_dps() -> float:
+    raw = (os.environ.get("EMORI_HEAD_FAST_DPS", "") or "").strip()
+    try:
+        value = float(raw) if raw else _HEAD_FAST_DPS_DEFAULT
+    except ValueError:
+        return _HEAD_FAST_DPS_DEFAULT
+    return value if 5.0 <= value <= 500.0 else _HEAD_FAST_DPS_DEFAULT
 
 
 def gaze_after_lookup_enabled() -> bool:
@@ -1665,6 +1681,12 @@ class LiveDriver:
         #   face: the v2 robot node's own face tracker (motion.gaze_active, ~10 Hz poll)
         self.last_body_seen_at: Optional[float] = None
         self.last_face_seen_at: Optional[float] = None
+        # When the node's face tracker last selected a face (monotonic, from motion.face_seen_s
+        # at each gesture tick), and when the head last moved faster than head_fast_dps():
+        # the face-height lift and barge-in's self-motion guard.
+        self.node_face_seen_at: Optional[float] = None
+        self.head_fast_at: Optional[float] = None
+        self._head_prev: Optional[tuple] = None
         # Set (under ``_lock``) when the ROBOT asked Pokamind to end the session --
         # walk-away, presence-absence, or a stalled turn. The completion Pokamind
         # then sends back is indistinguishable from a learner finishing normally,
@@ -2521,7 +2543,9 @@ class LiveDriver:
 
         if not face_height_idle_enabled() or not getattr(self.tracker, "active", False):
             return 0.0
-        seen = self.last_face_seen_at
+        seen = self.node_face_seen_at
+        if seen is None:
+            seen = self.last_face_seen_at
         if seen is not None and time.monotonic() - seen < _FACE_HELD_S:
             return 0.0
         return attend_up_pitch_deg()
@@ -3072,6 +3096,33 @@ class LiveDriver:
         self.last_body_seen_at = self.last_presence
         self._body_ever_seen = True
 
+    def note_head_pose(self, state: Optional[dict]) -> None:
+        """Every gesture tick (10 Hz): the measured head pose and the node's face age.
+
+        The head's angular speed feeds barge-in's self-motion guard: the array sits in the
+        head, next to its motors. The node's face age, kept exact (not just "fresh"), tells
+        the face-height lift when the node has stopped composing poses onto a face."""
+
+        now = time.monotonic()
+        rpy = _rpy_of(state.get("head_pose")) if isinstance(state, dict) else None
+        if rpy is not None:
+            prev = self._head_prev
+            self._head_prev = (now, rpy)
+            if prev is not None and 0.02 < now - prev[0] < 0.5:
+                moved = math.degrees(math.sqrt(sum((a - b) ** 2 for a, b in zip(rpy, prev[1]))))
+                if moved / (now - prev[0]) >= head_fast_dps():
+                    self.head_fast_at = now
+        motion = _motion(state)
+        seen = motion.get("face_seen_s") if isinstance(motion, dict) else None
+        if isinstance(seen, (int, float)) and not isinstance(seen, bool) and seen >= 0:
+            self.node_face_seen_at = now - float(seen)
+
+    def head_motion_age(self) -> Optional[float]:
+        """Seconds since the head last moved faster than head_fast_dps(); None if unknown."""
+
+        at = self.head_fast_at
+        return None if at is None else time.monotonic() - at
+
     def note_face_seen(self) -> None:
         """The robot node's own face tracker has a face (``motion.gaze_active``).
 
@@ -3233,6 +3284,9 @@ class IdleTicker:
         the pose onto the face aim. Outside a session, 0 (the old poses)."""
 
         driver = self.driver
+        offset = getattr(driver, "face_height_offset", None)
+        if callable(offset):
+            return float(offset())
         if not face_height_idle_enabled() or not getattr(driver.tracker, "active", False):
             return 0.0
         seen = getattr(driver, "last_face_seen_at", None)
@@ -4650,6 +4704,9 @@ class GestureTicker:
                     note = getattr(self.driver, "note_face_seen", None)
                     if callable(note):
                         note()
+                note_pose = getattr(self.driver, "note_head_pose", None)
+                if callable(note_pose):
+                    note_pose(state)
                 self._note_residual(motion)
                 self._note_motors(state)
                 busy, why = self._robot_moving(motion)
