@@ -199,14 +199,19 @@ class BargeConfig:
     beam_deg: float = 30.0              # that beam's azimuth within this of the head's front
     energy_threshold: float = 1.0e5     # "wide": beam 0/1 speech energy that counts as speech
     sector_deg: float = 60.0            # "wide": accept speech within this many degrees of front
-    # A face seen this recently (0 = not required, the default). The front beam cannot tell
-    # front from back: on the owner's bench a voice right behind the robot stopped it 3 times,
-    # and only the face tracker told them apart. But in the owner's live roleplay
-    # (2026-12-13, robot 1) the robot's recorded emotion moves set the head's pitch outright
-    # and the tracker lost the learner for 6-50 s while they spoke, so a 3 s window refused
-    # every real interruption in that time. Use it only where the head holds the face through
-    # the robot's speech. No face seen at all this session never blocks.
-    face_window_s: float = 0.0
+    # Only a person the robot can SEE looking at it may stop it (owner, 2026-12-13): "if the
+    # robot cannot see a face looking at it then barge-in should not be activated ... only the
+    # person in front of it and it can see can activate barge-in when they speak". The face
+    # detector finds faces turned to the camera, never the back of a head or a face turned
+    # away; the head follows the face, so its speech is the beam ahead.
+    # face_window_s: a face seen this recently (0 = no face check). face_required: no face
+    # seen at all this session blocks too (else the beam alone decides, for a robot without
+    # a camera). A face lost while the robot itself moved fast (the camera moved, not the
+    # person) keeps for face_motion_window_s if the head moved within face_motion_recent_s.
+    face_window_s: float = 3.0
+    face_required: bool = True
+    face_motion_window_s: float = 6.0
+    face_motion_recent_s: float = 2.0
     # Self-motion guard: while the head moves fast (the hub measures it from the head pose,
     # driver.py head_fast_dps(), and passes how long ago), a read counts only with the chip's
     # speech flag on AND a front beam over motion_flag_energy. Live roleplay, robot 1,
@@ -244,6 +249,10 @@ class BargeConfig:
             energy_threshold=_env_float("EMORI_BARGE_ENERGY", d.energy_threshold, 1.0, 1.0e9),
             sector_deg=_env_float("EMORI_BARGE_SECTOR_DEG", d.sector_deg, 5.0, 90.0),
             face_window_s=_env_float("EMORI_BARGE_FACE_S", d.face_window_s, 0.0, 60.0),
+            face_required=(os.environ.get("EMORI_BARGE_FACE_REQUIRED", "") or
+                           ("1" if d.face_required else "0")).strip() != "0",
+            face_motion_window_s=_env_float("EMORI_BARGE_FACE_MOTION_S", d.face_motion_window_s,
+                                            0.0, 60.0),
             motion_hold_s=_env_float("EMORI_BARGE_MOTION_HOLD_S", d.motion_hold_s, 0.0, 5.0),
             motion_flag_energy=_env_float("EMORI_BARGE_MOTION_FLAG_ENERGY", d.motion_flag_energy,
                                           0.0, 1.0e9),
@@ -402,11 +411,18 @@ class BargeDetector:
                 return True
         return False
 
-    def _face_ok(self, face_age: Optional[float]) -> bool:
-        if self.config.face_window_s <= 0 or face_age is None:
-            # No face requirement, or no face signal on this robot: never block on it.
+    def _face_ok(self, face_age: Optional[float], motion_age: Optional[float] = None) -> bool:
+        c = self.config
+        if c.face_window_s <= 0:
+            return True                      # no face check
+        if face_age is None:
+            # No face seen at all this session: blocks when a face is required.
+            return not c.face_required
+        if face_age <= c.face_window_s:
             return True
-        return face_age <= self.config.face_window_s
+        # The face went out of view while the robot itself moved fast: the camera moved.
+        return (motion_age is not None and motion_age <= c.face_motion_recent_s
+                and face_age <= c.face_motion_window_s)
 
     # -- the state machine ---------------------------------------------------------------
     def feed(self, now: float, reading: Optional[ChipReading], robot_speaking: bool,
@@ -446,7 +462,7 @@ class BargeDetector:
             self._run_near += 1
             self._last_near = now
             if self._run >= self.config.duck_reads:
-                if self._face_ok(face_age):
+                if self._face_ok(face_age, motion_age):
                     self.state = self.DUCKED
                     return DUCK
                 if not self._blocked_this_run:
@@ -462,7 +478,7 @@ class BargeDetector:
             # burst ("vale", a laugh) never holds stop_min_speech_s of near reads.
             if (now - self._run_start >= self.config.stop_span_s
                     and self._run_near * self.config.tick_s >= self.config.stop_min_speech_s
-                    and self._face_ok(face_age)):
+                    and self._face_ok(face_age, motion_age)):
                 self.state = self.STOPPED
                 return STOP
             return None
@@ -730,11 +746,12 @@ class BargeWatcher:
                  f"within +-{c.beam_deg:.0f} deg)" if c.gate == GATE_FRONT
                  else f"wide (flag or > {c.energy_threshold:.0f}, sector +-{c.sector_deg:.0f} deg)")
         log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f, "
-                    "stop after %.2f s of speech (gaps <= %.2f s), gate %s, face %.1f s, "
-                    "moving head: flag + > %.0f for %.1f s",
+                    "stop after %.2f s of speech (gaps <= %.2f s), gate %s, face %.1f s%s "
+                    "(%.1f s after a fast head move), moving head: flag + > %.0f for %.1f s",
                     self.mode, c.voice_volume if self.mode == ON else 1.0,
                     c.duck_reads, self._duck_level(), c.stop_span_s, c.gap_s, where,
-                    c.face_window_s, c.motion_flag_energy, c.motion_hold_s)
+                    c.face_window_s, " required" if c.face_required else "",
+                    c.face_motion_window_s, c.motion_flag_energy, c.motion_hold_s)
 
     def _duck_level(self) -> float:
         base = self.config.voice_volume if self.mode == ON else 1.0

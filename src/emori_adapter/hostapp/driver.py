@@ -486,6 +486,27 @@ class RobotPlayer:
         except Exception:  # noqa: BLE001 - a transport blip must not kill the player
             pass
 
+    # The driver's face_height_offset (EMORI_FACE_HEIGHT_IDLE): pitch added to every head
+    # pose this player sends while no face is held. One place for every author -- speaking
+    # beats, cue moves, the "your turn" pose, nods, idle and engagement poses -- because any
+    # one of them authored around level put a standing learner's face out of the camera for
+    # as long as it held (live roleplay, robot 1, 2026-12-13: 15-30 s at a time).
+    pitch_lift: Optional[Callable[[], float]] = None
+
+    def _lifted(self, it):
+        lift_fn = self.pitch_lift
+        head = getattr(it, "head", None)
+        if lift_fn is None or head is None or getattr(it, "kind", "") not in (
+                "goto", "set_target", "look_at"):
+            return it
+        try:
+            lift = float(lift_fn())
+        except Exception:  # noqa: BLE001 - a lift is never worth a dropped move
+            return it
+        if not lift:
+            return it
+        return it.model_copy(update={"head": head.model_copy(update={"pitch": head.pitch + lift})})
+
     @property
     def busy(self) -> bool:
         """True when a motion is queued/playing — the gesture sensor suppresses
@@ -744,6 +765,7 @@ class RobotPlayer:
     def _apply_traced(self, it, plan: int, index: int) -> None:
         """``client.apply`` with its start and duration in the motion trace."""
 
+        it = self._lifted(it)
         started = time.monotonic()
         motion_trace.set_tag(plan, index)
         try:
@@ -1559,6 +1581,11 @@ class LiveDriver:
         self.plan_events: Optional[PlanEventStream] = PlanEventStream()
         self._plan_counts = SessionPlanCounts(self.plan_events)
         self.player.plan_events = self.plan_events
+        if face_height_idle_enabled():
+            try:
+                self.player.pitch_lift = self.face_height_offset
+            except AttributeError:      # a player double that refuses new attributes
+                pass
         self._bcfg = behavior_config
         self._tcfg = translation_config
         self.translator = Translator(self._tcfg)
@@ -2196,8 +2223,11 @@ class LiveDriver:
         # submit_legacy_motion like every other training motion so an add-on mode
         # that owns the robot still suppresses it. A fixed pose: it puts a standing
         # learner's face in the camera, and face tracking takes over from it (below).
+        # With EMORI_FACE_HEIGHT_IDLE the player lifts every pose to face height while no
+        # face is held, this one included: authored at 0 so it is not lifted twice.
         self.submit_legacy_motion(
-            [R.gaze_to(0.0, pitch_deg=attend_up_pitch_deg(), duration=0.6,
+            [R.gaze_to(0.0, pitch_deg=(0.0 if face_height_idle_enabled()
+                                       else attend_up_pitch_deg()), duration=0.6,
                        reason="look up at the person (session start)")]
         )
         # ...and tell the robot node a person is here, so face look-at may run. The
@@ -2497,7 +2527,7 @@ class LiveDriver:
             # A sentence that arrives while this runs takes the head from it straight away.
             generation = self.cue.generation
             self.submit_legacy_motion(
-                self._at_face_height(intents), drop_if_busy=True,
+                intents, drop_if_busy=True,
                 yields=((lambda: self.cue.generation != generation)
                         if self._motion_sync else None))
             return
@@ -2532,9 +2562,8 @@ class LiveDriver:
             self.counters["engagement_held_listening"] += 1
         if gaze is not None:
             self.submit_legacy_motion(
-                self._at_face_height(
-                    [R.neutral_gaze(duration=max(_HELD_GAZE_S, float(gaze.duration)),
-                                    reason="neutral gaze (held while listening)")]),
+                [R.neutral_gaze(duration=max(_HELD_GAZE_S, float(gaze.duration)),
+                                reason="neutral gaze (held while listening)")],
                 drop_if_busy=True)
 
     def face_height_offset(self) -> float:
@@ -2549,23 +2578,6 @@ class LiveDriver:
         if seen is not None and time.monotonic() - seen < _FACE_HELD_S:
             return 0.0
         return attend_up_pitch_deg()
-
-    def _at_face_height(self, intents: list) -> list:
-        """The engagement lane's head poses (scan, lean-in, nods, neutral gaze), lifted to
-        face height while no face is held: authored around level, every cycle would lower
-        the camera to a standing learner's chest and the face tracker could not find them."""
-
-        offset = self.face_height_offset()
-        if not offset:
-            return intents
-        lifted = []
-        for intent in intents:
-            head = getattr(intent, "head", None)
-            if head is not None and getattr(intent, "kind", "") in ("goto", "look_at"):
-                intent = intent.model_copy(
-                    update={"head": head.model_copy(update={"pitch": head.pitch + offset})})
-            lifted.append(intent)
-        return lifted
 
     def _ceremony_motion(self, move: tuple, fallback: list, *, reason: str) -> list:
         """Greeting/farewell as one of Pollen's own recordings, when armed.
@@ -3258,41 +3270,19 @@ class IdleTicker:
             # 5-18 s, and an 18-degree scan in that gap reads as a robot that stopped
             # caring the moment they finished speaking.
             self.driver.submit_legacy_motion(
-                [R.attentive_breath(self._seq, reason="idle: listening",
-                                    pitch_base=self._face_height())], drop_if_busy=True
+                [R.attentive_breath(self._seq, reason="idle: listening")], drop_if_busy=True
             )
             return
         if self.attentive_while_starting and self._session_starting():
             # The same held, on-axis breath: the robot is about to talk to this person.
             self.driver.submit_legacy_motion(
-                [R.attentive_breath(self._seq, reason="idle: session starting",
-                                    pitch_base=self._face_height())],
+                [R.attentive_breath(self._seq, reason="idle: session starting")],
                 drop_if_busy=True,
             )
             return
         self.driver.submit_legacy_motion(
-            [R.look_around(self._seq, reason="idle: stay alive",
-                           pitch_base=self._face_height())], drop_if_busy=True
+            [R.look_around(self._seq, reason="idle: stay alive")], drop_if_busy=True
         )
-
-    def _face_height(self) -> float:
-        """The pitch an idle pose is authored around (EMORI_FACE_HEIGHT_IDLE).
-
-        In a session with no face held, the session's look-up: authored around level, a
-        breath or a scan lowers the camera to a standing learner's chest, and the face
-        tracker cannot find a face it cannot see. With a face held, 0: the node composes
-        the pose onto the face aim. Outside a session, 0 (the old poses)."""
-
-        driver = self.driver
-        offset = getattr(driver, "face_height_offset", None)
-        if callable(offset):
-            return float(offset())
-        if not face_height_idle_enabled() or not getattr(driver.tracker, "active", False):
-            return 0.0
-        seen = getattr(driver, "last_face_seen_at", None)
-        if seen is not None and time.monotonic() - seen < _FACE_HELD_S:
-            return 0.0
-        return attend_up_pitch_deg()
 
     def _ending(self) -> bool:
         """The frame acknowledged the end (``ending_at``, set only with EMORI_EARLY_SUMMARY)."""

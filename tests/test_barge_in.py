@@ -157,7 +157,7 @@ def test_only_a_person_facing_the_robot_from_the_front_stops_it():
     # Run a: the robot's head stayed near level, so the face tracker never held the owner
     # (the state before EMORI_GAZE_AFTER_LOOKUP): replayed as no face signal, the beam alone
     # decides.
-    stops = _direction_stops("owner_directions_a", BargeConfig(), use_face=False)
+    stops = _direction_stops("owner_directions_a", BargeConfig(face_window_s=0.0), use_face=False)
     expect = _expect("owner_directions_a")
     for trial, n in stops.items():
         if expect[trial] == "stop" and "45" not in trial:
@@ -169,7 +169,8 @@ def test_only_a_person_facing_the_robot_from_the_front_stops_it():
 
 
 def test_the_wide_gate_stopped_for_voices_not_facing_the_robot():
-    stops = _direction_stops("owner_directions_a", BargeConfig(gate="wide"), use_face=False)
+    stops = _direction_stops("owner_directions_a", BargeConfig(gate="wide", face_window_s=0.0),
+                             use_face=False)
     expect = _expect("owner_directions_a")
     false = sum(n for trial, n in stops.items() if expect[trial] != "stop")
     assert false >= 10
@@ -185,7 +186,7 @@ def test_a_voice_behind_the_robot_is_told_apart_only_by_the_face():
         if expect[trial] != "stop":
             assert n == 0, trial
     # Without the face signal, the front beam hears a voice right behind the robot as ahead.
-    no_face = _direction_stops("owner_directions_b", BargeConfig(), use_face=False)
+    no_face = _direction_stops("owner_directions_b", BargeConfig(face_window_s=0.0), use_face=False)
     assert no_face["s06_behind"] >= 1
 
 
@@ -327,26 +328,40 @@ def test_the_voice_ending_while_ducked_releases():
     assert d.feed(1.0, None, False) == RELEASE
 
 
-def test_no_face_is_needed_by_default():
-    # Live roleplay 2026-12-13: the robot's recorded moves pulled the head off the learner's
-    # face for 6-50 s, and a face window refused every real interruption in that time.
+def test_only_a_person_the_robot_can_see_looking_at_it_may_stop_it():
+    # Owner, 2026-12-13: no face looking at the robot, no barge-in -- a face turned away or
+    # the back of a head is not a face to the detector.
     d = BargeDetector(BargeConfig())
-    assert d.config.face_window_s == 0.0
-    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
-    assert STOP in actions
-
-
-def test_a_face_window_when_set_needs_a_recent_face_and_a_missing_signal_never_blocks():
-    # The front beam cannot tell front from back; nobody behind the robot shows it a face.
-    d = BargeDetector(BargeConfig(face_window_s=3.0))
-    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
+    assert d.config.face_window_s == 3.0 and d.config.face_required
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=None)       # never saw a face
     assert actions == [None] * 20
-    d = BargeDetector(BargeConfig(face_window_s=3.0))
-    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=2.5)
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=9.1)        # turned away 9 s ago
+    assert actions == [None] * 20
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=0.2)        # looking at it
     assert STOP in actions
-    # No face seen at all this session (camera off, nobody found): the beam alone decides.
-    d = BargeDetector(BargeConfig(face_window_s=3.0))
+
+
+def test_a_face_lost_to_the_robots_own_move_keeps_for_a_while():
+    # The camera moved, not the person: a fast head move within 2 s keeps a face 6 s old.
+    d = BargeDetector(BargeConfig())
+    actions = [d.feed(0.055 * i, _near(), True, 5.0, motion_age=0.5) for i in range(20)]
+    assert STOP in actions
+    d = BargeDetector(BargeConfig())                # ...but not once the head has been still
+    actions = [d.feed(0.055 * i, _near(), True, 5.0, motion_age=3.0) for i in range(20)]
+    assert STOP not in actions
+    d = BargeDetector(BargeConfig())                # ...nor a face gone longer than that
+    actions = [d.feed(0.055 * i, _near(), True, 7.0, motion_age=0.5) for i in range(20)]
+    assert STOP not in actions
+
+
+def test_without_a_face_requirement_the_beam_alone_decides():
+    d = BargeDetector(BargeConfig(face_required=False))
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=None)
+    assert STOP in actions
+    d = BargeDetector(BargeConfig(face_window_s=0.0))
+    actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=30.0)
     assert STOP in actions
 
 
@@ -379,23 +394,23 @@ def _motor_noise(n: int, flagged=(3, 9)) -> list:
 
 
 def test_motor_noise_while_the_head_moves_fast_never_stops_the_robot():
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=0.0))
     actions, _ = _feed_moving(d, 0.0, _motor_noise(20), motion_age=0.1)
     assert DUCK not in actions and STOP not in actions
     # The same reads with the head still: the strong beam alone used to stop the robot.
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=0.0))
     actions, _ = _feed_moving(d, 0.0, _motor_noise(20), motion_age=None)
     assert STOP in actions
 
 
 def test_a_voice_while_the_head_moves_fast_still_stops_the_robot():
     voice = [ChipReading(FRONT, True, (5.0e5, 0.0), (FRONT, FRONT - 1.0))] * 20
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=0.0))
     actions, _ = _feed_moving(d, 0.0, voice, motion_age=0.0)
     assert STOP in actions
     # ...but the flag over too little energy does not, while moving.
     weak = [ChipReading(FRONT, True, (5.0e4, 0.0), (FRONT, FRONT - 1.0))] * 20
-    d = BargeDetector(BargeConfig())
+    d = BargeDetector(BargeConfig(face_window_s=0.0))
     actions, _ = _feed_moving(d, 0.0, weak, motion_age=0.0)
     assert STOP not in actions
 

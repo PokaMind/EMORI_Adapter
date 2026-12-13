@@ -1165,7 +1165,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1181,9 +1181,13 @@ EMORI_HEAD_FAST_DPS deg/s (measured from the head pose at 10 Hz; within MOTION_H
 read counts only with the speech flag on AND a front beam over MOTION_FLAG_ENERGY: live roleplay
 2026-12-13, three stops with nobody speaking, all on big head snaps, their reads flagged in only
 1-3 of 10-16; robot-only bench of every roleplay move with the robot talking: 0 near reads.
-FACE_S > 0 also needs, once the face tracker has seen a face this session, a face in the last
-FACE_S seconds; off by default because the robot's recorded moves pulled the head off the
-learner's face for 6-50 s in that roleplay and a 3 s window refused every real interruption. Owner's direction bench,
+Only a person the robot can SEE looking at it may stop it (owner, 2026-12-13): a face in the
+last FACE_S seconds (the detector finds faces turned to the camera, never the back of a head);
+FACE_REQUIRED=1 blocks too when no face has been seen at all this session (0: the beam alone
+decides then, for a robot without a camera). A face lost while the robot itself moved fast
+(the camera moved, not the person) keeps for FACE_MOTION_S if the head moved in the last 2 s.
+The face tracker holds the learner only with EMORI_GAZE_AFTER_LOOKUP and EMORI_FACE_HEIGHT_IDLE:
+without them a standing learner's face left the camera for 15-30 s at a time. Owner's direction bench,
 robot 1, 2026-12-13, robot talking at 0.75 and the owner talking over it from 16 places: every
 interruption made facing the robot from the front stopped it; back turned, sideways, at either
 side, behind, 3 m away, short words and phone music never did (wide: 13 false stops). The beam
@@ -1218,8 +1222,8 @@ off (default), observe (decide and log "would duck / would stop", touch nothing,
 unchanged) or on. Needs the voice link. At hub stop the voice goes back to full volume, and a
 duck a crashed run left behind is undone at the next start in every mode. `/api/status`
 reports it under `barge_in` (with `face_blocked`). Takes a restart. Defaults: front, 3e5, 1e4,
-30 deg, 0 (no face needed), 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech, 0.5 s
-gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
+30 deg, 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech,
+0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
 ```
 
 Shipped in `.env.example` as `#EMORI_BARGE_IN=off` (the tuning values commented out with their defaults).
@@ -1777,11 +1781,13 @@ EMORI_GAZE_AFTER_LOOKUP=1: the face detector is switched on only once the sessio
 and look-up (EMORI_ATTEND_UP_PITCH_DEG) have played, or after 8 s. The node relaxes to the pose
 it was armed at after losing a face for 4 s; armed straight away, that was the pre-session pose
 (a standing learner's waist), so a lost face never came back into view.
-EMORI_FACE_HEIGHT_IDLE=1: in a session with no face held, the idle scan and listening breath and
-the engagement lane's poses (scan, lean-in, nods, neutral gaze) are authored around the session
-look-up instead of level, so the face stays in the camera and can be found again. With a face
-held they stay relative to it (the node composes them onto the face aim). Both default off (0);
-on for robot 1. Take a restart.
+EMORI_FACE_HEIGHT_IDLE=1: in a session with no face held (the node's last face over 2 s old,
+past its 1.5 s anchor), the robot player lifts EVERY head pose it sends to the session look-up
+-- speaking beats, cue moves, the "your turn" pose, nods, idle and engagement poses -- so the
+face stays in the camera and is found again; authored around level, any of them put a
+standing learner's face out of view for as long as it held (15-30 s in the live roleplay).
+With a face held they stay relative to it (the node composes them onto the face aim). The
+recorded Pollen moves cannot be lifted. Both default off (0); on for robot 1. Take a restart.
 ```
 
 Shipped in `.env.example` as `#EMORI_GAZE_AFTER_LOOKUP=0` and `#EMORI_FACE_HEIGHT_IDLE=0`.

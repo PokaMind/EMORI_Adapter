@@ -400,26 +400,29 @@ def test_the_session_ending_before_the_look_up_never_arms_the_detector(monkeypat
     assert True not in client.gaze_calls
 
 
-def test_with_no_face_held_the_engagement_poses_are_lifted_to_face_height(monkeypatch):
+def test_with_no_face_held_the_player_lifts_every_head_pose_to_face_height(monkeypatch):
     import time as _time
 
     from emori_adapter.behavior import repertoire as R
-    from emori_adapter.hostapp.driver import attend_up_pitch_deg
+    from emori_adapter.hostapp.driver import RobotPlayer, attend_up_pitch_deg
 
     monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "1")
     driver = _driver()
     driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
-    scan = R.look_around(0, reason="maintain attentive gaze")
+    player = RobotPlayer.__new__(RobotPlayer)
+    player.pitch_lift = driver.face_height_offset
+    beat = R.sustain_beat(0)                                   # a speaking beat, around level
     wiggle = R.perk_antennas()
-    lifted = driver._at_face_height([scan, wiggle])          # noqa: SLF001
-    assert lifted[0].head.pitch == scan.head.pitch + attend_up_pitch_deg()
-    assert lifted[0].head.yaw == scan.head.yaw
-    assert lifted[1] is wiggle                                # no head pose: untouched
-    driver.last_face_seen_at = _time.monotonic()              # a face held: relative to it
-    assert driver._at_face_height([scan])[0] is scan          # noqa: SLF001
-    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "0")
-    driver.last_face_seen_at = None
-    assert driver._at_face_height([scan])[0] is scan          # noqa: SLF001
+    assert player._lifted(beat).head.pitch == beat.head.pitch + attend_up_pitch_deg()
+    assert player._lifted(beat).head.yaw == beat.head.yaw
+    assert player._lifted(wiggle) is wiggle                    # no head pose: untouched
+    driver.note_head_pose(_pose_state(face_seen_s=0.3))        # a face held: relative to it
+    assert player._lifted(beat) is beat
+    # The session look-up is authored at 0 when the player lifts it, so it lands at face
+    # height once, not twice.
+    look_up = next(i for b in driver.player.batches for i in b
+                   if i.reason == "look up at the person (session start)")
+    assert look_up.head.pitch == 0.0
 
 
 # --- the head's own motion and the node's face age (barge-in, face-height lift) ----------

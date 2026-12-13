@@ -1348,11 +1348,20 @@ def _build_app(overrides: dict | None = None):
 
     def _face_age() -> float | None:
         # A face is only tracked during a training session. In an add-on mode the last one
-        # seen belongs to somebody earlier, and says nothing about who is there now.
-        seen = driver.last_face_seen_at
-        if seen is None or not driver.tracker.active:
+        # seen belongs to somebody earlier, and says nothing about who is there now. The
+        # node's exact face age when the robot reports it (driver.note_head_pose), counted
+        # from this session's start; else the hub's own "fresh face" clock.
+        if not driver.tracker.active:
             return None
-        return time.monotonic() - seen
+        seen = getattr(driver, "node_face_seen_at", None)
+        started = getattr(driver, "session_started_at", None)
+        if seen is not None and started is not None and seen < started:
+            seen = None                      # a face from before this session
+        if seen is None:
+            seen = driver.last_face_seen_at
+        if seen is None:
+            return None
+        return max(0.0, time.monotonic() - seen)
 
     # Follows the capture profile: it only has a say while a mode holds the microphone.
     mic_gate = ov["mic_gate"] if "mic_gate" in ov else MicGate(

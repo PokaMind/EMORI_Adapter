@@ -119,42 +119,11 @@ def test_attentive_breath_is_small_and_on_axis():
 # --- EMORI_FACE_HEIGHT_IDLE: no face held -> the idle poses stay at face height ---------
 
 
-def test_with_no_face_held_the_idle_poses_keep_a_standing_learners_face_in_view(monkeypatch):
-    from emori_adapter.hostapp.driver import attend_up_pitch_deg
-
+def test_the_idle_poses_are_authored_as_before_and_the_player_lifts_them(monkeypatch):
+    # EMORI_FACE_HEIGHT_IDLE lifts in RobotPlayer, once, for every author.
     monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "1")
     driver = _FakeDriver()
     driver.last_face_seen_at = None
     idle = IdleTicker(driver, idle_after_s=0.0)
-    idle._tick()  # noqa: SLF001 - the scan, outside a user turn
-    up = attend_up_pitch_deg()
-    scan = driver.motions[-1][0]
-    assert scan.reason == "idle: stay alive" and scan.head.pitch in (up + 3.0, up + 6.0)
-    driver.watchdog.on_armed(now=time.monotonic())
-    idle._tick()  # noqa: SLF001 - the listening breath
-    breath = driver.motions[-1][0]
-    assert breath.reason == "idle: listening" and breath.head.pitch in (up - 3.0, up - 1.0)
-    assert breath.head.yaw == 0.0
-
-
-def test_with_a_face_held_the_idle_poses_stay_relative_to_the_face(monkeypatch):
-    # The node composes every other author's pose onto the face aim while it holds a face.
-    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "1")
-    driver = _FakeDriver()
-    driver.last_face_seen_at = time.monotonic()
-    idle = IdleTicker(driver, idle_after_s=0.0)
-    driver.watchdog.on_armed(now=time.monotonic())
-    idle._tick()  # noqa: SLF001
-    assert driver.motions[-1][0].head.pitch in (-3.0, -1.0)
-
-
-def test_face_height_idle_is_off_by_default_and_outside_a_session(monkeypatch):
-    driver = _FakeDriver()
-    driver.last_face_seen_at = None
-    idle = IdleTicker(driver, idle_after_s=0.0)
-    idle._tick()  # noqa: SLF001
-    assert driver.motions[-1][0].head.pitch in (3.0, 6.0)
-    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "1")
-    driver.tracker.active = False
     idle._tick()  # noqa: SLF001
     assert driver.motions[-1][0].head.pitch in (3.0, 6.0)
