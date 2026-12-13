@@ -196,7 +196,13 @@ class BargeConfig:
     gate: str = "front"
     beam_energy: float = 3.0e5          # a front beam's speech energy that counts on its own
     beam_flag_energy: float = 1.0e4     # ...and with the chip's speech flag on
-    beam_deg: float = 30.0              # that beam's azimuth within this of the head's front
+    # That beam's azimuth within this of the head's front. The head centres the face it
+    # tracks, so the learner sits at ~0 deg; 30 deg let a phone talking 12-22 deg to the side
+    # of the learner stop the robot while their face was in view (live roleplay, robot 1,
+    # 2026-12-13: 4 stops). 12 deg kept every real interruption in every recording (both
+    # direction benches, the laptop replays 20/20, the live ones) and none of those 4; 10 deg
+    # began to lose real ones (17/20). Closer than that, a voice is the learner's to the chip.
+    beam_deg: float = 12.0
     energy_threshold: float = 1.0e5     # "wide": beam 0/1 speech energy that counts as speech
     sector_deg: float = 60.0            # "wide": accept speech within this many degrees of front
     # Only a person the robot can SEE looking at it may stop it (owner, 2026-12-13): "if the

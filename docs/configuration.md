@@ -1222,7 +1222,8 @@ off (default), observe (decide and log "would duck / would stop", touch nothing,
 unchanged) or on. Needs the voice link. At hub stop the voice goes back to full volume, and a
 duck a crashed run left behind is undone at the next start in every mode. `/api/status`
 reports it under `barge_in` (with `face_blocked`). Takes a restart. Defaults: front, 3e5, 1e4,
-30 deg, 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech,
+12 deg (30 let a phone 12-22 deg beside the learner stop the robot while their face was in
+view; 12 kept every real interruption recorded), 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech,
 0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
 ```
 
