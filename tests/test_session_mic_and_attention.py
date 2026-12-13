@@ -18,6 +18,10 @@ from emori_adapter.hostapp.extensions import HostExtension
 def _pitch_from_the_default(monkeypatch):
     """A developer's own .env must not decide where "up" is; the tuning test sets it."""
     monkeypatch.delenv("EMORI_ATTEND_UP_PITCH_DEG", raising=False)
+    # EMORI_FACE_HEIGHT_IDLE is on by default (robot 1's setting): the look-up is then authored
+    # level and the robot player lifts it. These rows are about the authored look-up itself;
+    # the lifted path has its own row below.
+    monkeypatch.setenv("EMORI_FACE_HEIGHT_IDLE", "0")
 
 
 @pytest.fixture(autouse=True)
@@ -188,6 +192,20 @@ def test_look_up_is_a_repertoire_pose_on_the_legacy_submit_path(monkeypatch):
     driver.set_legacy_motion_enabled(True)
     driver.start_session(SessionInfo(session_id="s2", person_id="p2", lang="en"))
     assert any("look up" in reason for reason in _reasons(player))
+
+
+def test_with_face_height_on_by_default_the_player_carries_the_look_up(monkeypatch):
+    """Authored level, lifted once by the player while no face is held (never twice)."""
+    from emori_adapter.hostapp.driver import LiveDriver, SessionInfo, attend_up_pitch_deg
+    from emori_adapter.robot.client import DryRunRobotClient
+
+    monkeypatch.delenv("EMORI_FACE_HEIGHT_IDLE", raising=False)
+    player = _RecordingPlayer()
+    driver = LiveDriver(DryRunRobotClient(), player=player, fiware_factory=None)
+    driver.start_session(SessionInfo(session_id="s1", person_id="p1", lang="en"))
+    look_up = player.submitted[-1][0]
+    assert "look up" in look_up.reason and look_up.head.pitch == 0.0
+    assert driver.face_height_offset() == attend_up_pitch_deg() < 0
 
 
 def test_look_up_pitch_is_env_tunable_and_clamped(monkeypatch):
