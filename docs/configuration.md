@@ -1203,7 +1203,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_BEFORE_S`, `EMORI_BARGE_VAD_AFTER_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_ELSEWHERE_DEG`, `EMORI_BARGE_VAD_ELSEWHERE_S`, `EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S`, `EMORI_BARGE_VAD_ELSEWHERE_BURSTS`, `EMORI_BARGE_SELFCHECK_GATED_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_FACE_REPLY_S`, `EMORI_BARGE_FACE_REPLY_MAX_S`, `EMORI_BARGE_SPEAKING_HOLD_S`, `EMORI_BARGE_REPLY_GAP_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_HOLD_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_BEFORE_S`, `EMORI_BARGE_VAD_AFTER_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_ELSEWHERE_DEG`, `EMORI_BARGE_VAD_ELSEWHERE_S`, `EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S`, `EMORI_BARGE_VAD_ELSEWHERE_BURSTS`, `EMORI_BARGE_SELFCHECK_GATED_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1224,6 +1224,15 @@ last FACE_S seconds (the detector finds faces turned to the camera, never the ba
 FACE_REQUIRED=1 blocks too when no face has been seen at all this session (0: the beam alone
 decides then, for a robot without a camera). A face lost while the robot itself moved fast
 (the camera moved, not the person) keeps for FACE_MOTION_S if the head moved in the last 2 s.
+A face seen at most FACE_REPLY_S seconds before the robot's current reply began, or during it,
+counts for the rest of that reply (never one older than FACE_REPLY_MAX_S; 0 turns this off):
+the robot's own reply moves (a recorded expression at a sentence start) take the camera off the
+learner, and the tracker does not find them again while the moves play. Live, robot 1,
+2026-12-14: the face was last seen 0.0-1.5 s into three replies and not again for up to 13 s,
+and the FACE_S rule refused 7 of the owner's 10 runs of speech ahead (face 6.9-13.2 s old);
+"seen since 3 s before the reply" passes all 10 with 2.4 s to spare, and a voice in a reply no
+face was seen near is still refused. A reply begins at the robot's first voice after more than
+REPLY_GAP_S of silence (the learner's turn and the thinking time are longer).
 The face tracker holds the learner only with EMORI_GAZE_AFTER_LOOKUP and EMORI_FACE_HEIGHT_IDLE:
 without them a standing learner's face left the camera for 15-30 s at a time. Owner's direction bench,
 robot 1, 2026-12-13, robot talking at 0.75 and the owner talking over it from 16 places: every
@@ -1277,8 +1286,21 @@ A run of speech that has lasted STOP_SPAN_S, with no silence over GAP_S (pauses 
 keep a sentence whole) and at least STOP_SPEECH_S of it heard as speech, queues the verb
 `barge`: the /session shell relays it to the Pokamind frame, which stops the reply and opens
 the learner's turn. A shorter or sparser burst (a backchannel, a laugh, a short "vale") only
-dips the voice; it comes back up once the run ends. Laptop bench at 75 %: 20/20 interruptions
-stopped (median 1.36 s after the person starts), 0/12 backchannels, 0 false stops.
+dips the voice; it comes back up once the run ends, but never before DUCK_HOLD_S after the read
+that dipped it: the speech gate puts the dip 0.28-0.34 s after that read and wpctl ~0.1 s more,
+so with GAP_S alone the voice came back up 0.3-0.7 s after it went down, before the chip heard
+the person at the lower level (live, robot 1, 2026-12-14: 3 dips, all released after 3-4 near
+reads; robot 4 bench replay: 25 -> 28 of 50 interruptions stopped, 0/30 backchannels, 0 noise
+stops). Laptop bench at 75 %: 20/20 interruptions stopped (median 1.36 s after the person
+starts), 0/12 backchannels, 0 false stops.
+"While the robot speaks" covers its pauses up to SPEAKING_HOLD_S: with no echo of the robot to
+strip, a pause is where the chip hears a person best, and a stop there drops the rest of the
+reply (a stop after the last sentence is skipped by the page, nothing is playing). 0.5 s, the
+value before 2026-12-15, stopped reading 0.7 s into a pause, which reset the run and released
+the dip: live, robot 1, 2026-12-14, 14 pauses inside replies went unread (4.6 s), 2 of the 3
+dips began with the owner talking in one, and the longest pause inside a reply was 1.5 s. Reads
+in a pause never count for the self-check below (no voice to leak, and the person talking there
+is not the robot).
 Even `on` only dips or stops while the session page's caps report says `barge: 1` (Pokamind
 kiosk tuning barge_v1); any other page leaves it observing. The voice comes back up at once
 when the page reports it skipped the barge (intro, re-prompt, ending), when the reply ends, or
@@ -1287,13 +1309,21 @@ add-on mode. If over 30% of the chip reads taken while the robot speaks hear spe
 (judged on the chip's own reads, before the speech gate, once 10 s have been read -- 20 s,
 SELFCHECK_GATED_S, with the speech gate on, so people sitting down during the intro cannot
 decide it alone), barge-in stays off for the rest of that session.
-Every dip is logged when it ends as one line `[BARGE] episode stop|release near_rate= reads=
-face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving/speech (energies in
-thousands, angles in degrees with 90 ahead, moving 1 under the self-motion guard, speech the
-speech gate's verdict: 1 speech, 0 not speech, x someone else talking, - not judged; t from the
-first speech read; a few reads before the dip included). A run of sound ahead the gate refused
-(DUCK_READS reads in a row) is logged once: "[BARGE] sound ahead (direction N deg) is not speech:
-not ducking", or "... while someone else is talking: not ducking".
+Every dip is logged when it ends as one line `[BARGE] episode stop|release(gap|voice-ended|off)
+near_rate= reads= face= reply= at=` (a release because the speech stopped, the robot's voice
+ended, or the self-check switched barge-in off) with each read as
++t/angle/flag/beam0/beam1/az0/az1/near/moving/speech
+(energies in thousands, angles in degrees with 90 ahead, moving 1 under the self-motion guard,
+speech the speech gate's verdict: 1 speech, 0 not speech, x someone else talking, - not judged;
+t from the first speech read; a few reads before the dip included; +t/q a tick past
+SPEAKING_HOLD_S, not read; +t/- a read that failed or was skipped); reply is how far into the
+reply the first speech read came (s) and at its UTC time to the millisecond. A release is
+written about 1.5 s later, its reads after a `|`, so a person who went on talking shows. A run
+of sound ahead the gate refused (DUCK_READS reads in a row) is logged once, with the reads before
+it: "[BARGE] sound ahead (direction N deg) is not speech: not ducking reads=...", or "... while
+someone else is talking: not ducking reads=...", and one the face check refused as "[BARGE]
+speech ahead (direction N deg) but no face for N s (reply N s in, head ...): not ducking
+reads=...".
 Numbers only, never audio.
 on (the default since 2026-12-13, when the owner made robot 1's settings every robot's, barge-in
 included once it was proven there), observe (decide and log "would duck / would stop", touch

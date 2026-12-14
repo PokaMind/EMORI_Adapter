@@ -50,8 +50,21 @@ So the decision here is a duck-then-stop state machine over those readings:
 * DUCKED: the robot's voice is turned down at once (the chip then hears the person even
   better). Speech still going ``stop_span_s`` after it began -> STOP: the page is told to
   stop the reply and listen. A gap longer than ``gap_s`` first -> RELEASE: a backchannel,
-  the voice comes back up and the reply goes on.
+  the voice comes back up and the reply goes on. A duck lasts at least ``duck_hold_s``, so
+  the chip gets to hear the person at the lower level before that is decided.
 * STOPPED: nothing more until the robot's voice has ended; then the volume is restored.
+
+"The robot speaks" covers a whole reply, the pauses between its sentences included
+(``speaking_hold_s``): with no echo to strip, a pause is when the chip hears the person
+best, and a stop there drops the rest of the reply. A face seen just before the reply or
+during it counts for the whole reply (``face_reply_s``): the robot's own reply moves turn
+the camera off the learner, the learner has not gone anywhere.
+
+Live, robot 1, 2026-12-14 22:14-22:20 (voice 1.0, the gate before these three): the owner
+talked over the robot 5 times and it never stopped. 7 of their 10 runs of speech ahead were
+refused for a face 6.9-13.2 s old (lost 0.0-1.5 s into the reply, at a recorded move), and
+the 3 ducks released after 3-4 near reads: two began in a pause the watcher stopped reading
+0.7 s into, and each duck came back up 0.3-0.7 s after it went down.
 
 ``EMORI_BARGE_IN``: ``off`` (default: nothing here runs and nothing is read),
 ``observe`` (reads the chip and logs what it would do, never ducks or stops), ``on``.
@@ -124,6 +137,17 @@ _CMD_TIMEOUT_S = 2.0
 _FULL_VOLUME = 1.0
 _EPISODE_PREROLL = 8      # reads kept before a duck (about 0.45 s)
 _EPISODE_MAX = 80         # an episode longer than this (about 4.5 s) is written anyway
+_EPISODE_POSTROLL = 27    # reads kept after a release (about 1.5 s): did the person go on?
+# Angles are compared to a thousandth of a degree: the chip's float32 radians put a voice
+# exactly 12 deg off at 11.9999 on one side and 12.0001 on the other (live 2026-12-14: 78
+# deg counted, 102 deg did not).
+_ANGLE_DECIMALS = 3
+
+
+def _off_front_deg(angle: float) -> float:
+    """How far ``angle`` (radians, the chip's frame) is from the head's front, in degrees."""
+
+    return round(abs(math.degrees(angle - FRONT_RAD)), _ANGLE_DECIMALS)
 
 # The voice-delay loopback's playback stream: after the delay, so the room hears a duck
 # at once, and carrying only the robot's voice (deploy/robot/voice-delay.sh).
@@ -215,6 +239,13 @@ class BargeConfig:
     # A silence longer than this ends the speech run. 0.33 s broke a sentence at its word
     # pauses (bench: one 1.8 s interruption missed in both runs); 0.5 s keeps it whole.
     gap_s: float = 0.5
+    # ...but a duck lasts at least this long from the read that earned it. The speech gate
+    # puts the duck 0.28-0.34 s after that read and wpctl ~0.1 s more, so with gap_s alone the
+    # voice came back up 0.3-0.7 s after it went down, before the chip had heard the person at
+    # the lower level (live, robot 1, 2026-12-14: 3 ducks, each released after 3-4 near reads;
+    # robot 4 bench replay: 24 -> 27-29 of 50 interruptions stopped, no backchannel or noise
+    # stop added). The price: a dip for a backchannel lasts ~1 s instead of ~0.5 s.
+    duck_hold_s: float = 1.0
     # Near reads (x tick_s) a run needs before it stops: a sentence holds far more than a
     # burst that merely spans stop_span_s ("vale ... si"). Bench at 75 %, with gap 0.5:
     # 20/20 interruptions stopped (median 1.25 s, max 1.53 s), 0/12 backchannels, 0 false.
@@ -263,6 +294,17 @@ class BargeConfig:
     face_required: bool = True
     face_motion_window_s: float = 6.0
     face_motion_recent_s: float = 2.0
+    # A face seen at most face_reply_s before the current reply began, or during it, counts for
+    # the rest of that reply. The robot's own reply moves (a recorded expression at a sentence
+    # start) turn the camera off the learner, and the tracker does not find them again while
+    # the moves play: live, robot 1, 2026-12-14, the face was last seen 0.0-1.5 s into replies
+    # 2, 3 and 5 and not again for up to 13 s, and the 3 s rule refused 7 of the owner's 10
+    # runs of speech ahead (face 6.9-13.2 s old). "Seen since 3 s before the reply" passes all
+    # 10 with 2.4 s to spare; a voice in a reply no face was seen near is still refused, and
+    # the beam and direction must still put the voice ahead. 0 = face_window_s alone. A face
+    # older than face_reply_max_s never counts this way (a long reply, the learner gone).
+    face_reply_s: float = 3.0
+    face_reply_max_s: float = 30.0
     # Self-motion guard: while the head moves fast (the hub measures it from the head pose,
     # driver.py head_fast_dps(), and passes how long ago), a read counts only with the chip's
     # speech flag on AND a front beam over motion_flag_energy. Live roleplay, robot 1,
@@ -319,7 +361,18 @@ class BargeConfig:
     vad_elsewhere_ahead_s: float = 0.25
     vad_elsewhere_bursts: int = 2
     tick_s: float = 0.055               # read pace, as measured (about 18 reads/s)
-    speaking_hold_s: float = 0.5        # a pause between sentences is still the same reply
+    # Robot silence up to this long is still the same reply: the chip is read through the
+    # pauses between sentences, where it hears a person best (no echo of the robot's voice to
+    # strip), and a stop there drops the rest of the reply. 0.5 s stopped reading 0.7 s into
+    # a pause, which reset the run and released the duck: live, robot 1, 2026-12-14, 14 pauses
+    # inside replies went unread (4.6 s), 2 of the 3 ducks began with the owner talking in
+    # one, and the longest pause inside a reply was 1.50 s (robot 4 bench replay: 1.3, 1.6 and
+    # 2.0 s alike, no false stop added). A stop after the last sentence is harmless: the page
+    # skips it (nothing is playing).
+    speaking_hold_s: float = 1.6
+    # Robot silence longer than this makes the next voice a new reply (for face_reply_s): the
+    # learner's turn and the thinking time between two replies are longer than that.
+    reply_gap_s: float = 3.0
     stop_grace_s: float = 3.0           # page did not stop the voice by then -> un-duck
     selfcheck_speech_s: float = 10.0    # robot speech read before the self-check judges
     # ...with the speech gate on: noise the gate refuses (people sitting down during the intro)
@@ -334,6 +387,7 @@ class BargeConfig:
             duck_reads=int(_env_float("EMORI_BARGE_DUCK_READS", d.duck_reads, 1, 10)),
             stop_span_s=_env_float("EMORI_BARGE_STOP_SPAN_S", d.stop_span_s, 0.2, 3.0),
             gap_s=_env_float("EMORI_BARGE_GAP_S", d.gap_s, 0.1, 1.5),
+            duck_hold_s=_env_float("EMORI_BARGE_DUCK_HOLD_S", d.duck_hold_s, 0.0, 3.0),
             stop_min_speech_s=_env_float("EMORI_BARGE_STOP_SPEECH_S", d.stop_min_speech_s, 0.0, 3.0),
             gate=_env_gate(d.gate),
             beam_energy=_env_float("EMORI_BARGE_BEAM_ENERGY", d.beam_energy, 1.0, 1.0e9),
@@ -348,6 +402,12 @@ class BargeConfig:
                            ("1" if d.face_required else "0")).strip() != "0",
             face_motion_window_s=_env_float("EMORI_BARGE_FACE_MOTION_S", d.face_motion_window_s,
                                             0.0, 60.0),
+            face_reply_s=_env_float("EMORI_BARGE_FACE_REPLY_S", d.face_reply_s, 0.0, 30.0),
+            face_reply_max_s=_env_float("EMORI_BARGE_FACE_REPLY_MAX_S", d.face_reply_max_s,
+                                        1.0, 120.0),
+            speaking_hold_s=_env_float("EMORI_BARGE_SPEAKING_HOLD_S", d.speaking_hold_s,
+                                       0.2, 3.0),
+            reply_gap_s=_env_float("EMORI_BARGE_REPLY_GAP_S", d.reply_gap_s, 0.5, 30.0),
             motion_hold_s=_env_float("EMORI_BARGE_MOTION_HOLD_S", d.motion_hold_s, 0.0, 5.0),
             motion_flag_energy=_env_float("EMORI_BARGE_MOTION_FLAG_ENERGY", d.motion_flag_energy,
                                           0.0, 1.0e9),
@@ -490,6 +550,7 @@ class BargeDetector:
         self._run_start = 0.0
         self._run_near = 0          # near reads since the run began (its amount of speech)
         self._last_near = 0.0
+        self._duck_t = 0.0          # the read that earned the current duck
         self._speech_s = 0.0
         self._near_s = 0.0
         self._last_t: Optional[float] = None
@@ -517,8 +578,7 @@ class BargeDetector:
             loud = max(reading.energies) > self.config.energy_threshold
         if not (reading.speech or loud):
             return False
-        off_front = abs(math.degrees(reading.angle - FRONT_RAD))
-        return off_front <= self.config.sector_deg
+        return _off_front_deg(reading.angle) <= self.config.sector_deg
 
     def _front_beam(self, reading: ChipReading, moving: bool = False) -> bool:
         """Speech, carried by a focused beam that points ahead of the head.
@@ -530,8 +590,7 @@ class BargeDetector:
 
         if reading.energies is None:
             return False
-        if (self.config.doa_deg > 0
-                and abs(math.degrees(reading.angle - FRONT_RAD)) > self.config.doa_deg):
+        if self.config.doa_deg > 0 and _off_front_deg(reading.angle) > self.config.doa_deg:
             return False                     # the dominant voice is not where the face is
         azimuths = reading.azimuths if reading.azimuths is not None else (reading.angle,) * 2
         if moving:
@@ -539,12 +598,14 @@ class BargeDetector:
         else:
             floor = self.config.beam_flag_energy if reading.speech else self.config.beam_energy
         for energy, azimuth in zip(reading.energies, azimuths):
-            if (energy > floor
-                    and abs(math.degrees(azimuth - FRONT_RAD)) <= self.config.beam_deg):
+            if energy > floor and _off_front_deg(azimuth) <= self.config.beam_deg:
                 return True
         return False
 
-    def _face_ok(self, face_age: Optional[float], motion_age: Optional[float] = None) -> bool:
+    def _face_ok(self, face_age: Optional[float], motion_age: Optional[float] = None,
+                 reply_age: Optional[float] = None) -> bool:
+        """``reply_age``: how long ago the robot's current reply began (None: not known)."""
+
         c = self.config
         if c.face_window_s <= 0:
             return True                      # no face check
@@ -552,6 +613,11 @@ class BargeDetector:
             # No face seen at all this session: blocks when a face is required.
             return not c.face_required
         if face_age <= c.face_window_s:
+            return True
+        # Seen just before this reply began or during it: the robot's own reply moves took
+        # the camera off the face, the learner is still there.
+        if (c.face_reply_s > 0 and reply_age is not None
+                and face_age <= min(reply_age + c.face_reply_s, c.face_reply_max_s)):
             return True
         # The face went out of view while the robot itself moved fast: the camera moved.
         return (motion_age is not None and motion_age <= c.face_motion_recent_s
@@ -561,10 +627,15 @@ class BargeDetector:
     def feed(self, now: float, reading: Optional[ChipReading], robot_speaking: bool,
              face_age: Optional[float] = None,
              motion_age: Optional[float] = None, *,
-             check: Optional[ChipReading] = None) -> Optional[str]:
+             check: Optional[ChipReading] = None,
+             reply_age: Optional[float] = None,
+             voice: Optional[bool] = None) -> Optional[str]:
         """``check``: the read the self-check judges when it differs from ``reading`` -- the
         chip's own read when the speech gate took the speech out of it, so a robot whose echo
-        leaks into the chip still switches barge-in off."""
+        leaks into the chip still switches barge-in off. ``reply_age``: time since the current
+        reply began (the face rule). ``voice``: the robot's voice is sounding at this read
+        (False in a pause inside the reply: the self-check skips it, there is no echo to judge
+        and the person talking in it is not the robot); None counts as sounding."""
 
         dt = 0.0 if self._last_t is None else max(0.0, min(0.5, now - self._last_t))
         self._last_t = now
@@ -576,9 +647,9 @@ class BargeDetector:
             return RELEASE if was_ducked else None
         self.moving = motion_age is not None and motion_age <= self.config.motion_hold_s
         near = self.near_speech(reading, self.moving)
-        if reading is not None:
-            # Every look at the chip while the robot speaks, whatever the state: an echo
-            # that leaks through holds the voice ducked, so counting only while listening
+        if reading is not None and voice is not False:
+            # Every look at the chip while the robot's voice sounds, whatever the state: an
+            # echo that leaks through holds the voice ducked, so counting only while listening
             # would never see it.
             self._selfcheck(dt, near if check is None else self.near_speech(check, self.moving))
         if self.disabled:
@@ -600,8 +671,9 @@ class BargeDetector:
             self._run_near += 1
             self._last_near = now
             if self._run >= self.config.duck_reads:
-                if self._face_ok(face_age, motion_age):
+                if self._face_ok(face_age, motion_age, reply_age):
                     self.state = self.DUCKED
+                    self._duck_t = now
                     return DUCK
                 if not self._blocked_this_run:
                     self._blocked_this_run = True
@@ -616,11 +688,12 @@ class BargeDetector:
             # burst ("vale", a laugh) never holds stop_min_speech_s of near reads.
             if (now - self._run_start >= self.config.stop_span_s
                     and self._run_near * self.config.tick_s >= self.config.stop_min_speech_s
-                    and self._face_ok(face_age, motion_age)):
+                    and self._face_ok(face_age, motion_age, reply_age)):
                 self.state = self.STOPPED
                 return STOP
             return None
-        if now - self._last_near > self.config.gap_s:
+        if (now - self._last_near > self.config.gap_s
+                and now - self._duck_t >= self.config.duck_hold_s):
             self.state = self.LISTEN
             self._run = 0
             return RELEASE
@@ -866,7 +939,7 @@ class BargeWatcher:
         self._gate_run = False          # this run of sound ahead was refused (and logged)
         self._refused_reads = 0         # reads ahead refused in a row (logged at duck_reads)
         # Reads waiting for the speech detector's verdict (t, reading, speaking, face_age,
-        # motion_age), and when someone else was last heard talking (watcher clock).
+        # motion_age, reply_age, voice), and when someone else was last heard talking.
         self._held: deque = deque()
         # Reads with the chip's flag well off front (t, burst start), as they are taken.
         self._off: deque = deque()
@@ -889,12 +962,16 @@ class BargeWatcher:
         # The page's latest ``caps`` said it stops a reply on ``barge`` (barge_v1).
         self._page_can_stop = False
         self._voice_seen_at: Optional[float] = None
+        self._reply_start: Optional[float] = None   # the current reply's first voice
         self._stopped_at: Optional[float] = None
-        # Episode log: the chip reads of each duck, with a short pre-roll, written as one line
-        # when it ends in a stop or a release (numbers only), so any false stop or miss can be
-        # explained afterwards. (t, reading, near) per read.
+        # Episode log: the chip reads of each duck, with a short pre-roll (and after a release,
+        # an after-roll), written as one line when it ends (numbers only), so any false stop or
+        # miss can be explained afterwards. (t, reading, near, moving, speech, speaking,
+        # reply_age) per read.
         self._recent: deque = deque(maxlen=_EPISODE_PREROLL)
         self._episode: Optional[list] = None
+        self._episode_how = RELEASE
+        self._released_at: Optional[int] = None     # the release's index in the episode
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -920,13 +997,17 @@ class BargeWatcher:
         gate = (f"silero >= {c.vad_threshold:.2f} in {c.vad_min_frames} frames from "
                 f"-{c.vad_before_s:.2f} to +{c.vad_after_s:.2f} s of each read{elsewhere}"
                 if self.vad is not None else "OFF (the chip alone decides)")
-        log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f, "
-                    "stop after %.2f s of speech (gaps <= %.2f s), gate %s, face %.1f s%s "
+        reply = (f" or seen from {c.face_reply_s:.1f} s before the reply (at most "
+                 f"{c.face_reply_max_s:.0f} s ago)" if c.face_reply_s > 0 else "")
+        log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f "
+                    "for at least %.2f s, stop after %.2f s of speech (gaps <= %.2f s), reads "
+                    "through pauses up to %.1f s, gate %s, face %.1f s%s%s "
                     "(%.1f s after a fast head move), moving head: flag + > %.0f for %.1f s, "
                     "speech gate %s",
                     self.mode, c.voice_volume if self.mode == ON else 1.0,
-                    c.duck_reads, self._duck_level(), c.stop_span_s, c.gap_s, where,
-                    c.face_window_s, " required" if c.face_required else "",
+                    c.duck_reads, self._duck_level(), c.duck_hold_s, c.stop_span_s, c.gap_s,
+                    c.speaking_hold_s, where,
+                    c.face_window_s, reply, " required" if c.face_required else "",
                     c.face_motion_window_s, c.motion_flag_energy, c.motion_hold_s, gate)
 
     def _duck_level(self) -> float:
@@ -967,9 +1048,13 @@ class BargeWatcher:
             return None
         voice = bool(self.robot_speaking())
         if voice:
+            if self._voice_seen_at is None or now - self._voice_seen_at > self.config.reply_gap_s:
+                self._reply_start = now
             self._voice_seen_at = now
         speaking = self._voice_seen_at is not None and (
             now - self._voice_seen_at) <= self.config.speaking_hold_s
+        reply_age = (round(now - self._reply_start, 2)
+                     if speaking and self._reply_start is not None else None)
         reading = None
         if speaking and not self.detector.disabled and self.detector.state != BargeDetector.STOPPED:
             reading = self._read_chip()
@@ -978,7 +1063,8 @@ class BargeWatcher:
                 self.counters.failed_reads += 1
         face_age, motion_age = self._face_age(), self._motion_age()
         if self.vad is None:
-            fed = [self._feed(now, reading, reading, speaking, face_age, motion_age, None)]
+            fed = [self._feed(now, reading, reading, speaking, face_age, motion_age, None,
+                              reply_age, voice)]
         else:
             # The speech gate: each read waits (in order) until the speech detector has had
             # its say on it -- see _drain.
@@ -987,7 +1073,7 @@ class BargeWatcher:
             if self._elsewhere_read(reading, moving):
                 self._off.append((now, self._last_off_seq != self._seq - 1))
                 self._last_off_seq = self._seq
-            self._held.append((now, reading, speaking, face_age, motion_age))
+            self._held.append((now, reading, speaking, face_age, motion_age, reply_age, voice))
             fed = self._drain(now)
         # After a stop the voice stays ducked until the reply has ended; a page that did
         # not stop it (no barge_v1, an old build) gets the voice back after the grace.
@@ -1006,17 +1092,21 @@ class BargeWatcher:
 
     def _feed(self, t: float, raw: Optional[ChipReading], seen: Optional[ChipReading],
               speaking: bool, face_age: Optional[float], motion_age: Optional[float],
-              speech: Any) -> tuple:
+              speech: Any, reply_age: Optional[float] = None,
+              voice: Optional[bool] = None) -> tuple:
         was_disabled = self.detector.disabled
         blocks_before = self.detector.face_blocks
         action = self.detector.feed(t, seen, speaking, face_age, motion_age,
-                                    check=None if seen is raw else raw)
-        self._note_read(t, raw, action, seen, speech)
+                                    check=None if seen is raw else raw,
+                                    reply_age=reply_age, voice=voice)
+        self._note_read(t, raw, action, seen, speech, speaking, reply_age)
         if self.detector.face_blocks != blocks_before:
             self.counters.face_blocked += 1
             angle = round(math.degrees(raw.angle)) if raw is not None else None
-            log.warning("[BARGE] speech ahead (direction %s deg) but no face for %s s: not "
-                        "ducking", angle, face_age)
+            motion = "still" if motion_age is None else f"moved {motion_age:.1f} s ago"
+            log.warning("[BARGE] speech ahead (direction %s deg) but no face for %s s (reply "
+                        "%s s in, head %s): not ducking reads=%s", angle, face_age, reply_age,
+                        motion, self._rows_text(list(self._recent)))
         if self.detector.disabled and not was_disabled:
             self.counters.disabled_sessions += 1
         return action, t, raw
@@ -1037,14 +1127,15 @@ class BargeWatcher:
         c = self.config
         out = []
         while self._held:
-            t, raw, speaking, face_age, motion_age = self._held[0]
+            t, raw, speaking, face_age, motion_age, reply_age, voice = self._held[0]
+            ctx = (reply_age, voice)
             moving = motion_age is not None and motion_age <= c.motion_hold_s
             ahead = raw is not None and self.detector.near_speech(raw, moving)
             other = not ahead and self._elsewhere_read(raw, moving)
             if not ahead and not other:
                 self._held.popleft()
                 self._end_refused_run()     # a quiet read, a failed one, or no robot speech
-                out.append(self._feed(t, raw, raw, speaking, face_age, motion_age, None))
+                out.append(self._feed(t, raw, raw, speaking, face_age, motion_age, None, *ctx))
                 continue
             verdict = self._verdict(t, now)
             if verdict is _WAIT:
@@ -1058,16 +1149,16 @@ class BargeWatcher:
                     self.counters.elsewhere_reads += 1
                 self._end_refused_run()
                 out.append(self._feed(t, raw, raw, speaking, face_age, motion_age,
-                                      "x" if verdict is True else None))
+                                      "x" if verdict is True else None, *ctx))
                 continue
             if verdict is True and not self._talk_elsewhere(t, now):
                 self._end_refused_run()
-                out.append(self._feed(t, raw, raw, speaking, face_age, motion_age, True))
+                out.append(self._feed(t, raw, raw, speaking, face_age, motion_age, True, *ctx))
                 continue
             why = ("down" if verdict is None else "speech" if verdict is False else "elsewhere")
             self._refuse(raw, why)
             out.append(self._feed(t, raw, self._silent(raw), speaking, face_age, motion_age,
-                                  {"down": None, "speech": False, "elsewhere": "x"}[why]))
+                                  {"down": None, "speech": False, "elsewhere": "x"}[why], *ctx))
         while self._off and self._off[0][0] < now - max(3.0, c.vad_elsewhere_s + c.vad_hold_s + 0.5):
             self._off.popleft()
         return out
@@ -1099,7 +1190,7 @@ class BargeWatcher:
         deg = self.config.vad_elsewhere_deg
         if raw is None or deg <= 0 or moving or not raw.speech:
             return False
-        return abs(math.degrees(raw.angle - FRONT_RAD)) > deg
+        return _off_front_deg(raw.angle) > deg
 
     def _talk_elsewhere(self, t: float, now: float) -> bool:
         """Someone else talking around the read at ``t``: vad_elsewhere_bursts separate bursts
@@ -1129,8 +1220,11 @@ class BargeWatcher:
         return False
 
     def _session_edge(self, live: bool) -> None:
+        if self._episode is not None:
+            self._flush_episode()           # the session ended inside an episode's after-roll
         self.detector.new_session()
         self._voice_seen_at = None
+        self._reply_start = None
         self._stopped_at = None
         self._gate_run = False
         self._refused_reads = 0
@@ -1185,35 +1279,72 @@ class BargeWatcher:
                 self._restore()
 
     def _note_read(self, now: float, reading: Optional[ChipReading], action: Optional[str],
-                   gated: Optional[ChipReading] = None, speech: Optional[bool] = None) -> None:
-        if reading is None and self._episode is None:
-            return
+                   gated: Optional[ChipReading] = None, speech: Optional[bool] = None,
+                   speaking: bool = True, reply_age: Optional[float] = None) -> None:
         moving = bool(getattr(self.detector, "moving", False))
         seen = reading if gated is None else gated
-        row = (now, reading, self.detector.near_speech(seen, moving), moving, speech)
+        row = (now, reading, self.detector.near_speech(seen, moving), moving, speech, speaking,
+               reply_age)
+        if action == DUCK and self._episode is not None:
+            # A new duck inside the last episode's after-roll: that one ends here, and this one
+            # starts with the reads since its release.
+            tail = self._episode[self._released_at or len(self._episode):]
+            self._flush_episode()
+            self._recent.extend(tail)
         if self._episode is None:
             self._recent.append(row)
             if action == DUCK:
                 self._episode = list(self._recent)
                 self._recent.clear()
+                self._episode_how = RELEASE
+                self._released_at = None
             return
         self._episode.append(row)
-        if action in (STOP, RELEASE) or len(self._episode) >= _EPISODE_MAX:
-            self._log_episode(action or "cut", self._episode)
-            self._episode = None
+        if action == STOP:
+            self._episode_how = STOP
+            self._flush_episode()
+        elif action == RELEASE:
+            # why: the run ended (gap), the robot's voice ended, or the self-check switched off
+            why = ("off" if self.detector.disabled else "gap" if speaking else "voice-ended")
+            self._episode_how = f"{RELEASE}({why})"
+            self._released_at = len(self._episode)
+        elif self._released_at is not None:
+            if len(self._episode) - self._released_at >= _EPISODE_POSTROLL:
+                self._flush_episode()
+        elif len(self._episode) >= _EPISODE_MAX:
+            self._episode_how = "cut"
+            self._flush_episode()
 
-    def _log_episode(self, how: str, rows: list) -> None:
+    def _flush_episode(self) -> None:
+        rows, self._episode = self._episode, None
+        released, self._released_at = self._released_at, None
+        if rows:
+            self._log_episode(self._episode_how, rows, released)
+
+    def _log_episode(self, how: str, rows: list, released_at: Optional[int] = None) -> None:
         """One line per duck: each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving/speech,
         energies in thousands, angles in degrees (90 = ahead of the head), moving 1 when the
         self-motion guard applied, speech the speech gate's verdict (1 speech, 0 not speech,
-        x someone else talking, - not judged: nothing ahead, or no gate), t
-        from the duck's first near read, then the face age. Numbers only, never audio."""
+        x someone else talking, - not judged: nothing ahead, or no gate); ``+t/q`` a tick the
+        robot was past speaking_hold_s (not read), ``+t/-`` a read that failed or was skipped;
+        t from the duck's first near read. ``|`` marks a release: the reads after it show
+        whether the person went on. Then the face age, how far into the reply the first near
+        read came (s) and its wall-clock time (UTC). Numbers only, never audio."""
 
-        start = next((t for t, _r, near, _m, _s in rows if near), rows[0][0])
+        first = next((row for row in rows if row[2]), rows[0])
+        parts = self._row_tokens(rows, first[0])
+        if released_at is not None:
+            parts.insert(min(released_at, len(parts)), "|")
+        log.warning("[BARGE] episode %s near_rate=%.3f reads=%d face=%s reply=%s at=%s %s", how,
+                    self.detector.near_rate, len(rows), self._face_age(), first[6],
+                    self._wall(first[0]), " ".join(parts))
+
+    @staticmethod
+    def _row_tokens(rows: list, start: float) -> list:
         parts = []
-        for t, r, near, moving, speech in rows:
+        for t, r, near, moving, speech, speaking, _reply in rows:
             if r is None:
-                parts.append(f"{t - start:+.2f}/-")
+                parts.append(f"{t - start:+.2f}/{'-' if speaking else 'q'}")
                 continue
             e0, e1 = r.energies if r.energies is not None else (-1000.0, -1000.0)
             az = ("/".join(str(round(math.degrees(a))) for a in r.azimuths)
@@ -1221,8 +1352,26 @@ class BargeWatcher:
             sp = "-" if speech is None else speech if isinstance(speech, str) else int(speech)
             parts.append(f"{t - start:+.2f}/{round(math.degrees(r.angle))}/{int(bool(r.speech))}/"
                          f"{round(e0 / 1000)}/{round(e1 / 1000)}/{az}/{int(near)}/{int(moving)}/{sp}")
-        log.warning("[BARGE] episode %s near_rate=%.3f reads=%d face=%s %s", how,
-                    self.detector.near_rate, len(rows), self._face_age(), " ".join(parts))
+        return parts
+
+    def _rows_text(self, rows: list) -> str:
+        """Reads in the episode format, timed from the first near one: the pre-roll of a run
+        that was refused, so a refusal can be explained afterwards as a duck can."""
+
+        if not rows:
+            return "-"
+        start = next((row[0] for row in rows if row[2]), rows[0][0])
+        return " ".join(self._row_tokens(rows, start))
+
+    def _wall(self, t: float) -> str:
+        """Watcher-clock time ``t`` as UTC wall-clock time (to the millisecond), to line the
+        log up with the page's stages; the journal's own stamps are whole seconds."""
+
+        try:
+            w = time.time() - (self.clock() - t)
+        except Exception:  # noqa: BLE001
+            return "-"
+        return time.strftime("%H:%M:%S", time.gmtime(w)) + f".{int((w % 1) * 1000):03d}"
 
     def on_page_stage(self, stage: str, body: dict) -> None:
         """The session page's barge-in reports (relayed debug stages, any thread).
@@ -1271,17 +1420,19 @@ class BargeWatcher:
             return
         self._gate_run = True
         angle = round(math.degrees(reading.angle))
+        reads = self._rows_text(list(self._recent))
         if why == "down":
             self.counters.no_speech_gate += 1
             log.warning("[BARGE] sound ahead (direction %s deg) but the speech gate is not "
-                        "running: not ducking", angle)
+                        "running: not ducking reads=%s", angle, reads)
         elif why == "elsewhere":
             self.counters.elsewhere += 1
             log.warning("[BARGE] sound ahead (direction %s deg) while someone else is talking: "
-                        "not ducking", angle)
+                        "not ducking reads=%s", angle, reads)
         else:
             self.counters.not_speech += 1
-            log.warning("[BARGE] sound ahead (direction %s deg) is not speech: not ducking", angle)
+            log.warning("[BARGE] sound ahead (direction %s deg) is not speech: not ducking "
+                        "reads=%s", angle, reads)
 
     def _end_refused_run(self) -> None:
         self._refused_reads = 0

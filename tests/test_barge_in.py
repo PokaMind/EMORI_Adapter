@@ -266,11 +266,32 @@ def test_two_near_reads_duck_and_continued_speech_stops():
 
 def test_a_backchannel_only_dips_the_voice():
     d = BargeDetector(BargeConfig())
-    actions, t = _feed(d, 0.0, [_near()] * 6 + [_quiet()] * 12)    # gap_s is 0.5 s
+    actions, t = _feed(d, 0.0, [_near()] * 6 + [_quiet()] * 18)    # gap_s 0.5, duck_hold_s 1.0
     assert actions.count(DUCK) == 1
     assert actions.count(RELEASE) == 1
     assert STOP not in actions
     assert d.state == BargeDetector.LISTEN
+    # The dip lasts duck_hold_s from the read that earned it, not just gap_s past the last word.
+    assert (actions.index(RELEASE) - actions.index(DUCK)) * 0.055 >= 1.0 - 1e-9
+
+
+def test_a_duck_holds_long_enough_for_the_chip_to_hear_the_person_at_the_lower_level():
+    # Live, robot 1, 2026-12-14: the duck went down 0.28-0.34 s after its read (the speech
+    # gate) and came back up 0.5 s after the last near read, so the chip heard almost nothing
+    # at the lower level. Two near reads, then the robot's loud syllables mask the person for
+    # 0.6 s (zero energy), then the person is heard again: one run, and it stops.
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 3 + [_quiet()] * 11 + [_near()] * 12)
+    assert DUCK in actions and RELEASE not in actions and STOP in actions
+    # The rule before: released inside the masked stretch, then a fresh run from scratch.
+    d = BargeDetector(BargeConfig(duck_hold_s=0.0))
+    actions, _ = _feed(d, 0.0, [_near()] * 3 + [_quiet()] * 11 + [_near()] * 12)
+    assert RELEASE in actions and actions.index(RELEASE) < 14
+    # A word and nothing after it still comes back up, just not before the hold.
+    d = BargeDetector(BargeConfig())
+    actions, _ = _feed(d, 0.0, [_near()] * 2 + [_quiet()] * 25)
+    assert actions.count(RELEASE) == 1 and STOP not in actions
+    assert actions.index(RELEASE) * 0.055 >= 0.055 + 1.0 - 1e-9
 
 
 def test_short_gaps_inside_a_sentence_keep_the_run():
@@ -361,6 +382,54 @@ def test_a_face_lost_to_the_robots_own_move_keeps_for_a_while():
     assert STOP not in actions
 
 
+def test_a_face_seen_as_the_reply_began_counts_for_the_whole_reply():
+    # Live, robot 1, 2026-12-14: the face was last seen just after a reply began (a recorded
+    # move then took the camera off the learner) and the owner's interruptions 7-13 s later
+    # were refused. Seen at most face_reply_s (3 s) before the reply began, or during it:
+    # it counts for that reply.
+    d = BargeDetector(BargeConfig())
+    actions = [d.feed(0.055 * i, _near(), True, 12.0, reply_age=12.4 + 0.055 * i)
+               for i in range(20)]
+    assert DUCK in actions and STOP in actions
+    # Last seen 4 s before this reply began: not this exchange's face.
+    d = BargeDetector(BargeConfig())
+    actions = [d.feed(0.055 * i, _near(), True, 14.0, reply_age=10.0) for i in range(20)]
+    assert actions == [None] * 20 and d.face_blocks == 1
+    # A long reply: a face older than face_reply_max_s (30 s) never counts this way.
+    d = BargeDetector(BargeConfig())
+    actions = [d.feed(0.055 * i, _near(), True, 31.0, reply_age=32.0) for i in range(20)]
+    assert actions == [None] * 20
+    # Never a face this session: still refused; no reply known: the 3 s rule alone.
+    d = BargeDetector(BargeConfig())
+    assert [d.feed(0.055 * i, _near(), True, None, reply_age=5.0) for i in range(20)] == [None] * 20
+    d = BargeDetector(BargeConfig())
+    assert [d.feed(0.055 * i, _near(), True, 12.0) for i in range(20)] == [None] * 20
+    # face_reply_s 0: the rule before.
+    d = BargeDetector(BargeConfig(face_reply_s=0.0))
+    actions = [d.feed(0.055 * i, _near(), True, 12.0, reply_age=12.4) for i in range(20)]
+    assert actions == [None] * 20
+
+
+def test_the_watcher_times_each_reply_from_its_first_voice():
+    # The face is seen once, 0.5 s into a reply; the robot talks on for 10 s while the camera is
+    # off the learner, who then interrupts: it stops. The next reply (after 4 s of quiet, the
+    # learner's turn) has not seen the face, now 14 s old: refused.
+    clock = {"t": 0.0}
+    w, state, chip, ducker = _watcher(face_age=lambda: max(0.0, clock["t"] - 0.5))
+
+    def reading(t):
+        clock["t"] = t
+        state.voice = not 12.0 <= t < 16.0
+        return _near() if 10.0 <= t < 12.0 or t >= 16.5 else _quiet()
+
+    acts = _script(w, chip, 19.0, reading)
+    first = [a for t, a in acts if t < 12.0]
+    later = [a for t, a in acts if t >= 16.0]
+    assert DUCK in first and STOP in first and state.stops == 1
+    assert DUCK not in later and STOP not in later
+    assert w.counters.face_blocked == 1
+
+
 def test_without_a_face_requirement_the_beam_alone_decides():
     d = BargeDetector(BargeConfig(face_required=False))
     actions, _ = _feed(d, 0.0, [_near()] * 20, face_age=None)
@@ -388,7 +457,13 @@ def test_the_watcher_logs_an_interruption_the_face_check_refused(caplog):
     assert w.counters.face_blocked == 1
     assert w.status()["face_blocked"] == 1
     lines = [r.getMessage() for r in caplog.records if "no face for" in r.getMessage()]
-    assert lines == ["[BARGE] speech ahead (direction 90 deg) but no face for 12.0 s: not ducking"]
+    assert len(lines) == 1
+    assert lines[0].startswith("[BARGE] speech ahead (direction 90 deg) but no face for 12.0 s "
+                               "(reply 0.")
+    assert "s in, head still): not ducking reads=" in lines[0]
+    # ...with the run's reads, as an episode logs them (+t/angle/flag/.../near/moving/speech)
+    reads = lines[0].split("reads=", 1)[1].split()
+    assert reads and all(len(r.split("/")) == 10 for r in reads)
 
 
 def _motor_noise(n: int, flagged=(3, 9)) -> list:
@@ -864,6 +939,64 @@ def test_a_pause_between_sentences_is_still_the_same_reply():
     assert STOP in actions
 
 
+def test_the_chip_is_read_through_the_robots_pauses_where_it_hears_best():
+    # Live, robot 1, 2026-12-14: the owner began talking 0.6-0.7 s into a 0.9-1.3 s pause
+    # between two sentences, and the watcher stopped reading 0.7 s into it. Now a pause up to
+    # speaking_hold_s (1.6 s) is read like the speech around it: the interruption ducks and
+    # stops inside the pause (the page then drops the rest of the reply).
+    w, state, chip, ducker = _watcher()
+
+    def reading(t):
+        state.voice = not 1.0 <= t < 2.4          # a 1.4 s pause
+        return _near() if 1.4 <= t < 2.4 else _quiet()
+
+    acts = _script(w, chip, 2.5, reading)
+    assert [a for _t, a in acts] == [DUCK, STOP]
+    assert all(1.4 <= t < 2.4 for t, _a in acts) and state.stops == 1
+    # The rule before (0.5 s): deaf from 0.7 s into the pause -- a duck, then a release with
+    # the person still talking, exactly as live (A1 and A5, 2026-12-14).
+    w, state, chip, ducker = _watcher(config=BargeConfig(vad_elsewhere_ahead_s=0.0,
+                                                         speaking_hold_s=0.5))
+    assert [a for _t, a in _script(w, chip, 2.5, reading)] == [DUCK, RELEASE]
+
+
+def test_after_the_hold_the_reply_is_over_and_nothing_is_read():
+    w, state, chip, ducker = _watcher()
+    _, t = _ticks(w, 0.0, 4)
+    state.voice = False
+    before = chip.reads
+    _, t = _ticks(w, t, int(1.4 / 0.055))
+    assert chip.reads >= before + 20           # still the same reply: read on
+    _, t = _ticks(w, t, 10)                    # past speaking_hold_s (1.6 s)
+    reads = chip.reads
+    _ticks(w, t, 30)
+    assert chip.reads == reads                 # the reply is over: no more reads
+
+
+def test_reads_in_the_robots_pauses_never_count_for_the_self_check():
+    # The self-check asks whether the robot hears ITSELF; in a pause there is no voice to hear,
+    # and the person talking there (now read) must not switch barge-in off.
+    d = BargeDetector(BargeConfig(selfcheck_speech_s=1.0))
+    for i in range(100):
+        d.feed(0.055 * i, _near(), True, 1.0, voice=False)
+    assert d.near_rate == 0.0 and not d.disabled
+    d = BargeDetector(BargeConfig(selfcheck_speech_s=1.0))
+    for i in range(100):
+        d.feed(0.055 * i, _near(), True, 1.0, voice=True)
+    assert d.disabled                            # the robot's own voice still counts
+
+
+def test_the_learner_talking_in_every_pause_does_not_switch_barge_in_off():
+    w, state, chip, ducker = _watcher(vad=_Speech(False))     # nobody's speech is confirmed
+
+    def reading(t):
+        state.voice = (t % 4.0) < 2.6             # 2.6 s sentences, 1.4 s pauses (35 %)
+        return _quiet() if state.voice else _near()
+
+    _script(w, chip, 40.0, reading)
+    assert not w.detector.disabled and w.counters.disabled_sessions == 0
+
+
 def test_the_session_ending_drops_an_uncollected_stop_and_restores():
     w, state, chip, ducker = _watcher()
     chip.reading = _near()
@@ -920,6 +1053,44 @@ def test_tuning_values_out_of_range_fall_back(monkeypatch):
     assert cfg.stop_span_s == 0.8
     assert cfg.gap_s == BargeConfig().gap_s
     assert cfg.duck_volume == BargeConfig().duck_volume
+
+
+def test_the_reply_pause_duck_and_face_settings(monkeypatch):
+    d = BargeConfig()
+    assert (d.speaking_hold_s, d.duck_hold_s, d.face_reply_s, d.face_reply_max_s,
+            d.reply_gap_s) == (1.6, 1.0, 3.0, 30.0, 3.0)
+    monkeypatch.setenv("EMORI_BARGE_SPEAKING_HOLD_S", "0.5")
+    monkeypatch.setenv("EMORI_BARGE_DUCK_HOLD_S", "0")
+    monkeypatch.setenv("EMORI_BARGE_FACE_REPLY_S", "0")
+    monkeypatch.setenv("EMORI_BARGE_FACE_REPLY_MAX_S", "20")
+    monkeypatch.setenv("EMORI_BARGE_REPLY_GAP_S", "5")
+    cfg = BargeConfig.from_env()
+    assert (cfg.speaking_hold_s, cfg.duck_hold_s, cfg.face_reply_s, cfg.face_reply_max_s,
+            cfg.reply_gap_s) == (0.5, 0.0, 0.0, 20.0, 5.0)
+    monkeypatch.setenv("EMORI_BARGE_SPEAKING_HOLD_S", "9")       # out of range
+    monkeypatch.setenv("EMORI_BARGE_DUCK_HOLD_S", "-1")
+    cfg = BargeConfig.from_env()
+    assert (cfg.speaking_hold_s, cfg.duck_hold_s) == (1.6, 1.0)
+
+
+def test_a_voice_exactly_at_the_edge_counts_on_both_sides():
+    # The chip's directions are float32: 12 deg off read 11.9999 on one side and 12.0001 on
+    # the other (live, 2026-12-14: 78 deg counted, 102 deg did not).
+    import struct
+
+    def f32(x):
+        return struct.unpack("<f", struct.pack("<f", x))[0]
+
+    d = BargeDetector(BargeConfig())
+    for deg in (12.0, -12.0):
+        a = f32(FRONT + math.radians(deg))
+        assert d.near_speech(_beams(5.0e5, 0.0, az0=a, flag=True, angle=a)), deg
+    for deg in (12.5, -12.5):
+        a = f32(FRONT + math.radians(deg))
+        assert not d.near_speech(_beams(5.0e5, 0.0, az0=a, flag=True, angle=a)), deg
+    for deg in (30.0, -30.0):                  # the beam's own azimuth, the same way
+        az = f32(FRONT + math.radians(deg))
+        assert d.near_speech(_beams(5.0e5, 0.0, az0=az, flag=True)), deg
 
 
 # --- the hub wiring ----------------------------------------------------------------------
@@ -1026,18 +1197,67 @@ def test_each_duck_is_logged_with_its_reads_numbers_only(caplog):
     lines = [r.getMessage() for r in caplog.records if "[BARGE] episode" in r.getMessage()]
     assert len(lines) == 1 and lines[0].startswith("[BARGE] episode stop near_rate=")
     assert " face=1.0 " in lines[0]
-    reads = lines[0].split(" ", 6)[6].split()
+    # how far into the reply its first near read came, and when (UTC, to the millisecond)
+    head = lines[0].split()
+    assert head[6].startswith("reply=0.1") and head[7].startswith("at=") and len(head[7]) == 15
+    reads = lines[0].split(" ", 8)[8].split()
     assert len(reads) >= 17
-    # +t/angle/flag/beam0/beam1/az0/az1/near/moving
+    # +t/angle/flag/beam0/beam1/az0/az1/near/moving/speech
     assert all(len(r.split("/")) == 10 for r in reads)
-    # a backchannel: logged as a release
+    # a backchannel: logged as a release once the reads after it are in (did they go on?)
     w2, _s2, chip2, _d2 = _watcher()
     caplog.clear()
     chip2.reading = _near()
     _, t2 = _ticks(w2, 0.0, 5)
     chip2.reading = _quiet()
-    _ticks(w2, t2, 12)
-    assert any("[BARGE] episode release" in r.getMessage() for r in caplog.records)
+    _, t2 = _ticks(w2, t2, 25)
+    assert not any("[BARGE] episode" in r.getMessage() for r in caplog.records)
+    _ticks(w2, t2, 30)
+    lines = [r.getMessage() for r in caplog.records if "[BARGE] episode" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].startswith("[BARGE] episode release(gap) ")
+    tail = lines[0].split(" | ", 1)[1].split()
+    assert len(tail) == 27 and all(r.split("/")[7] == "0" for r in tail)
+
+
+def test_a_duck_right_after_a_release_logs_both_episodes(caplog):
+    w, state, chip, ducker = _watcher()
+    caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _quiet()
+    _, t = _ticks(w, t, 22)                    # released (duck_hold_s), after-roll running
+    chip.reading = _near()
+    _, t = _ticks(w, t, 3)                     # ducks again inside the after-roll
+    chip.reading = _quiet()
+    _ticks(w, t, 60)
+    lines = [r.getMessage() for r in caplog.records if "[BARGE] episode" in r.getMessage()]
+    assert [line.split()[2] for line in lines] == ["release(gap)", "release(gap)"]
+    assert w.counters.ducks == 2
+
+
+def test_the_end_of_a_session_writes_an_open_episode(caplog):
+    w, state, chip, ducker = _watcher()
+    caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _quiet()
+    _, t = _ticks(w, t, 22)                    # released, inside its after-roll
+    state.live = False
+    w.tick(t)
+    assert sum("[BARGE] episode release" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_a_robot_pause_past_the_hold_shows_in_the_log_as_q(caplog):
+    w, state, chip, ducker = _watcher()
+    caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
+    chip.reading = _near()
+    _, t = _ticks(w, 0.0, 3)
+    state.voice = False                         # the reply ends while the voice is ducked
+    chip.reading = _quiet()
+    _ticks(w, t, 60)
+    lines = [r.getMessage() for r in caplog.records if "[BARGE] episode" in r.getMessage()]
+    assert len(lines) == 1 and lines[0].rstrip().endswith("/q")
+    assert lines[0].startswith("[BARGE] episode release(gap) ")   # the run ended before the voice
 
 
 # --- the speech gate (2026-12-14): only speech may dip or stop the robot ---------------------
@@ -1053,7 +1273,11 @@ def test_a_sound_ahead_that_is_not_speech_never_ducks_or_stops(caplog):
     assert DUCK not in actions and STOP not in actions
     assert state.stops == 0 and not any(e.startswith("duck") for e in ducker.events)
     assert w.counters.not_speech == 1                     # one run, logged once
-    assert sum("is not speech" in r.getMessage() for r in caplog.records) == 1
+    lines = [r.getMessage() for r in caplog.records if "is not speech" in r.getMessage()]
+    assert len(lines) == 1
+    # ...with the reads before it (here: the quiet ones, then the refused one: speech 0)
+    reads = lines[0].split("reads=", 1)[1].split()
+    assert all(len(r.split("/")) == 10 for r in reads) and reads[-1].endswith("/0")
     # The self-check judges the chip's own reads, gate or no gate (an echo that leaks into
     # the chip must still turn barge-in off).
     assert w.detector.near_rate > 0.5
