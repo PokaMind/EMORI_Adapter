@@ -50,13 +50,14 @@ the spoken re-prompt, an ending) brings the voice straight back up; one it never
 does when the reply ends or after ``stop_grace_s``, whichever is first.
 
 The robot's own motion (``EMORI_BARGE_EGO``, hostapp/ego_noise.py; off by default, and then
-nothing below changes): each near-speech read is counted as ``1 - q`` of a read, q being how
-likely the motors alone were to make a read that strong in that motion state. A duck needs
-the run's credit, a stop needs today's span, gaps and speech in credit AND either near reads
-taken while the body was quiet or a full second of credit. A near read the motion could
-explain asks the player to go quiet (``QUIET``: antennas parked, gaze and head beats go on)
-so the next reads can be judged. Nothing is ever blanked: a person talking over a moving robot
-still counts, just less until the body is quiet. ``observe`` logs what it would do.
+nothing below changes): "confirm in quiet". A near-speech read taken while the antennas moved
+or the head moved fast is suspect: it never counts toward a duck or a stop, it asks the player
+to go quiet (``QUIET``: antennas held, head beats slowed, gaze goes on), and keeps a run of
+speech alive. Reads taken in quiet count with the rules above, so a person talking over a
+moving robot is heard once the body is quiet, a fraction of a second later; nothing is ever
+blanked. ``observe`` logs what it would do. With it on, the voice also moves naturally
+(``EMORI_BARGE_NATURAL``): a gentler duck ramped in and out, and a stop that fades the voice
+out instead of cutting it.
 
 Everything here fails safe: no chip, no PipeWire node, a USB error -> no barge-in, the
 robot simply talks as it always has, and the voice volume is always restored. A duck
@@ -119,6 +120,8 @@ _WPCTL = "wpctl"
 _PW_DUMP = "pw-dump"
 _CMD_TIMEOUT_S = 2.0
 _FULL_VOLUME = 1.0
+# The shortest pause between two steps of a volume glide (each step is one wpctl call).
+_RAMP_STEP_S = 0.015
 _EPISODE_PREROLL = 8      # reads kept before a duck (about 0.45 s)
 _EPISODE_MAX = 80         # an episode longer than this (about 4.5 s) is written anyway
 # The ego layer: a motor context that hears itself counts each read as at most this; quiet
@@ -126,6 +129,8 @@ _EPISODE_MAX = 80         # an episode longer than this (about 4.5 s) is written
 _CTX_CAPPED_W = 0.5
 _QUIET_PRECISION_N = 5
 _QUIET_PRECISION_DECAY_S = 60.0
+# A quiet episode is a success when a stop comes during it or this soon after it ends.
+_QUIET_SCORE_GRACE_S = 1.5
 
 # The voice-delay loopback's playback stream: after the delay, so the room hears a duck
 # at once, and carrying only the robot's voice (deploy/robot/voice-delay.sh).
@@ -173,6 +178,20 @@ def _env_float(name: str, default: float, low: float, high: float) -> float:
         log.warning("%s=%s is outside %s..%s; using %s", name, raw, low, high, default)
         return default
     return value
+
+
+def _env_switch(name: str) -> Optional[bool]:
+    """An on/off flag that may be left unset (None: its default applies)."""
+
+    raw = (os.environ.get(name, "") or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "on", "true", "yes"):
+        return True
+    if raw in ("0", "off", "false", "no"):
+        return False
+    log.warning("%s=%r is not on or off; leaving it unset", name, raw)
+    return None
 
 
 GATE_FRONT = "front"
@@ -270,24 +289,28 @@ class BargeConfig:
     selfcheck_speech_s: float = 10.0    # robot speech read before the self-check judges
     selfcheck_max_rate: float = 0.30    # near-speech share of robot speech that disables
     # --- the ego layer (EMORI_BARGE_EGO; hostapp/ego_noise.py). Unused while it is off. ---
-    # A duck needs the run's credit (sum of 1 - q over its near reads) to reach this, and
-    # never more than duck_reads: two still reads give 2.0, today's duck.
+    # With a robot's measured table only (optional): a duck also needs the run's credit (sum
+    # of 1 - q over its quiet near reads) to reach this, never more than duck_reads.
     duck_credit: float = 1.4
-    # A stop also needs either quiet_reads near reads taken in a quiet motor context (every
-    # near read of the run, when it has fewer), or this much speech in credit (x tick_s).
-    quiet_reads: int = 3
-    stop_credit_alt_s: float = 1.0
-    # Quiet mode asked for this long on a near read the motion could explain, extended while
-    # near reads go on, never past quiet_max_s from its start.
-    quiet_s: float = 0.6
-    quiet_max_s: float = 2.0
+    # Quiet mode asked for this long on a suspect read, extended while near reads go on (a
+    # person still talking keeps the body quiet), never past quiet_max_s from its start.
+    quiet_s: float = 1.3
+    quiet_max_s: float = 3.0
     # The gap a run may hold while the face follower turns the head (the voice is off the
     # head's front until the turn ends).
     slew_gap_s: float = 0.7
-    # A motor context is quiet when its survival at the lowest energy is at most this.
-    quiet_q_max: float = 0.02
-    # The room term's cap (ego_noise.RoomRate).
+    # The room term's cap (ego_noise.RoomRate, with a table only).
     room_cap: float = 0.15
+    # The natural voice (EMORI_BARGE_NATURAL; unset: on exactly when the ego layer acts):
+    # the duck dips soft_duck_db below the voice (instead of duck_volume's ~13 dB), ramped
+    # over duck_ramp_s both ways; a stop fades the voice to silence over stop_fade_s while
+    # the page is told at once (the voice-delay loopback and the page's own reaction carry
+    # the fade), and a faded voice the page never stopped comes back after stop_fade_grace_s.
+    natural: Optional[bool] = None
+    soft_duck_db: float = 6.0
+    duck_ramp_s: float = 0.1
+    stop_fade_s: float = 0.15
+    stop_fade_grace_s: float = 1.5
 
     @classmethod
     def from_env(cls) -> "BargeConfig":
@@ -319,14 +342,16 @@ class BargeConfig:
             face_motion_recent_s=_env_float("EMORI_BARGE_FACE_MOTION_RECENT_S",
                                             d.face_motion_recent_s, 0.0, 30.0),
             duck_credit=_env_float("EMORI_BARGE_DUCK_CREDIT", d.duck_credit, 0.5, 10.0),
-            quiet_reads=int(_env_float("EMORI_BARGE_QUIET_READS", d.quiet_reads, 1, 20)),
-            stop_credit_alt_s=_env_float("EMORI_BARGE_STOP_CREDIT_S", d.stop_credit_alt_s,
-                                         0.0, 5.0),
-            quiet_s=_env_float("EMORI_BARGE_QUIET_S", d.quiet_s, 0.1, 3.0),
+            quiet_s=_env_float("EMORI_BARGE_QUIET_S", d.quiet_s, 0.1, 5.0),
             quiet_max_s=_env_float("EMORI_BARGE_QUIET_MAX_S", d.quiet_max_s, 0.2, 10.0),
             slew_gap_s=_env_float("EMORI_BARGE_SLEW_GAP_S", d.slew_gap_s, 0.1, 2.0),
-            quiet_q_max=_env_float("EMORI_BARGE_QUIET_Q", d.quiet_q_max, 0.0, 0.5),
             room_cap=_env_float("EMORI_BARGE_ROOM_CAP", d.room_cap, 0.0, 0.5),
+            natural=_env_switch("EMORI_BARGE_NATURAL"),
+            soft_duck_db=_env_float("EMORI_BARGE_SOFT_DUCK_DB", d.soft_duck_db, 1.0, 30.0),
+            duck_ramp_s=_env_float("EMORI_BARGE_DUCK_RAMP_S", d.duck_ramp_s, 0.0, 0.5),
+            stop_fade_s=_env_float("EMORI_BARGE_STOP_FADE_S", d.stop_fade_s, 0.0, 0.5),
+            stop_fade_grace_s=_env_float("EMORI_BARGE_STOP_FADE_GRACE_S", d.stop_fade_grace_s,
+                                         0.3, 15.0),
         )
 
 
@@ -419,9 +444,10 @@ class BargeDetector:
 
     def __init__(self, config: BargeConfig) -> None:
         self.config = config
-        # The ego layer's quiet-mode precision, per coarse context, across sessions: the
-        # last outcomes (when, whether it ducked). Five in a row with no duck make that
-        # context's trigger stricter (2 near reads of the last 3) until 60 s pass.
+        # The ego layer's quiet-mode precision, per cause of suspicion ("A", "H", "R"...),
+        # across sessions: the last outcomes (when, whether a stop came of it). Five in a row
+        # with no stop make that cause's trigger stricter (2 near reads of the last 3) until
+        # 60 s pass.
         self._quiet_outcomes: dict[str, deque] = {}
         self.new_session()
 
@@ -443,13 +469,20 @@ class BargeDetector:
         # The last read was taken while the head moved fast (the self-motion guard applied).
         self.moving = False
         # --- the ego layer only (feed(..., ego=...)) ---
-        self._run_credit = 0.0      # sum of the run's near reads' credit (1 - q)
-        self._run_quiet = 0         # near reads of the run taken in a quiet motor context
+        self._run_credit = 0.0      # sum of the run's counted near reads' credit (1 - q)
+        self._run_any = 0           # near reads of the run, suspect ones included
+        # The first suspect near read of a stretch of near reads with no gap over gap_s:
+        # when a person talking over the moving robot began, if the duck that follows in
+        # quiet is theirs (the stop's span counts from it). None: no such stretch.
+        self._suspect_onset: Optional[float] = None
+        self._last_near_any: Optional[float] = None
         self.last_near = False      # the last read was near0 (today's rule)
-        self.last_w = 0.0           # ...and the credit it was given
+        self.last_suspect = False   # ...and the motion could have made it
+        self.last_w = 0.0           # ...and the credit it was given (0 when suspect)
         self.quiet_request: Optional[float] = None   # seconds of quiet mode this read asks for
         self.quiet_started = 0      # quiet episodes this session
-        self._quiet_episode: Optional[list] = None   # [coarse key, start, until, ducked]
+        self._quiet_episode: Optional[list] = None   # [cause, start, until, stopped]
+        self._quiet_scoring: deque = deque()         # ended episodes awaiting a stop's grace
         self._recent_near: deque = deque(maxlen=3)
         self._ctx_speech: dict[str, list] = {}       # coarse key -> [speech s, near s]
         self.ctx_capped: set = set()
@@ -593,31 +626,38 @@ class BargeDetector:
     # -- the ego layer -------------------------------------------------------------------
     def _feed_ego(self, now: float, reading: Optional[ChipReading], robot_speaking: bool,
                   face_age: Optional[float], motion_age: Optional[float], ego: Any) -> Optional[str]:
-        """``feed`` with the ego layer's view of the read (an ego_noise.EgoRead). The gate
-        (near0) is today's; each near read counts as w = 1 - q. With q = 0 and every motor
-        context quiet, every action and its time are today's."""
+        """``feed`` with the ego layer's view of the read (an ego_noise.EgoRead): confirm in
+        quiet. The gate (near0) is today's. A near read the motion could have made
+        (``ego.suspect``) never counts toward a duck or a stop: it asks for quiet mode and
+        keeps the run alive (its start, its gaps). Every other near read counts as today's
+        (w = 1 - q, q from an optional robot table, else 0). With no suspect read and q = 0,
+        every action and its time are today's."""
 
         c = self.config
         dt = 0.0 if self._last_t is None else max(0.0, min(0.5, now - self._last_t))
         self._last_t = now
         self.quiet_request = None
         self.last_near = False
+        self.last_suspect = False
         self.last_w = 0.0
         self._close_quiet(now)
         if not robot_speaking:
             was_ducked = self.state == self.DUCKED
             self.state = self.LISTEN
             self._run = 0
+            self._run_any = 0
+            self._suspect_onset = None
             self._blocked_this_run = False
             return RELEASE if was_ducked else None
         self.moving = motion_age is not None and motion_age <= c.motion_hold_s
         near = self.near_speech(reading, self.moving)
+        suspect = near and bool(ego.suspect)
         w = 0.0
-        if near:
+        if near and not suspect:
             w = max(0.0, min(1.0, 1.0 - float(ego.q)))
             if ego.coarse in self.ctx_capped:
                 w = min(w, _CTX_CAPPED_W)
-        self.last_near, self.last_w = near, w
+        self.last_near, self.last_suspect, self.last_w = near, suspect, w
         if reading is not None:
             self._selfcheck(dt, near)
             self._ctx_selfcheck(ego.coarse, dt, near)
@@ -638,54 +678,62 @@ class BargeDetector:
         if reading is not None:
             self._recent_near.append(near)
         if near and face_ok:
-            self._quiet_step(now, ego)
+            self._quiet_step(now, ego, suspect)
+        quiet_action = QUIET if self.quiet_request is not None and self._quiet_fresh(now) else None
+        if near:
+            if self._last_near_any is None or now - self._last_near_any > c.gap_s:
+                self._suspect_onset = None          # a new stretch of near reads
+            if suspect and self._suspect_onset is None:
+                self._suspect_onset = now
+            self._last_near_any = now
         if self.state == self.LISTEN:
             if not near:
                 self._run = 0
+                self._run_any = 0
                 self._blocked_this_run = False
                 return None
-            if self._run == 0:
+            if self._run_any == 0:
                 self._run_start = now
                 self._run_near = 0
                 self._run_credit = 0.0
-                self._run_quiet = 0
+            self._run_any += 1
+            self._last_near = now
+            if suspect:
+                return quiet_action
             self._run += 1
             self._run_near += 1
             self._run_credit += w
-            self._run_quiet += 1 if ego.quiet else 0
-            self._last_near = now
             if (self._run >= c.duck_reads
                     and self._run_credit >= min(c.duck_credit, float(c.duck_reads))):
                 if face_ok:
                     self.state = self.DUCKED
-                    if self._quiet_episode is not None:
-                        self._quiet_episode[3] = True
+                    if self._suspect_onset is not None:
+                        # The speech began with the suspect reads before the body was quiet.
+                        self._run_start = min(self._run_start, self._suspect_onset)
                     return DUCK
                 if not self._blocked_this_run:
                     self._blocked_this_run = True
                     self.face_blocks += 1
-            return QUIET if self.quiet_request is not None and self._quiet_fresh(now) else None
+            return quiet_action
         # DUCKED
         if near:
             self._last_near = now
-            self._run_near += 1
-            self._run_credit += w
-            self._run_quiet += 1 if ego.quiet else 0
-            speech = self._run_credit * c.tick_s
-            # Heard while the body was quiet (every near read of the run, if it has fewer
-            # than quiet_reads), or so much speech in credit that motion cannot explain it.
-            judged = (self._run_quiet >= min(c.quiet_reads, self._run_near)
-                      or speech >= c.stop_credit_alt_s)
-            if (now - self._run_start >= c.stop_span_s
-                    and speech >= c.stop_min_speech_s
-                    and judged and face_ok):
+            if not suspect:
+                self._run_near += 1
+                self._run_credit += w
+            # Today's stop, on the reads taken in quiet: the run's span (its first near read,
+            # suspect or not, is when the person began) and the speech heard in quiet.
+            if (not suspect and now - self._run_start >= c.stop_span_s
+                    and self._run_credit * c.tick_s >= c.stop_min_speech_s and face_ok):
                 self.state = self.STOPPED
+                self._quiet_stopped()
                 return STOP
-            return QUIET if self.quiet_request is not None and self._quiet_fresh(now) else None
+            return quiet_action
         gap = max(c.gap_s, c.slew_gap_s) if ego.slew else c.gap_s
         if now - self._last_near > gap:
             self.state = self.LISTEN
             self._run = 0
+            self._run_any = 0
             return RELEASE
         return None
 
@@ -695,9 +743,9 @@ class BargeDetector:
         ep = self._quiet_episode
         return ep is not None and ep[1] == now
 
-    def _quiet_step(self, now: float, ego: Any) -> None:
-        """A near read with the face in view: extend an open quiet episode, or open one when
-        the motion could explain the read (never in a quiet motor context)."""
+    def _quiet_step(self, now: float, ego: Any, suspect: bool) -> None:
+        """A near read with the face in view: extend an open quiet episode (a person still
+        talking keeps the body quiet), or open one on a suspect read."""
 
         c = self.config
         ep = self._quiet_episode
@@ -707,30 +755,42 @@ class BargeDetector:
                 ep[2] = until
                 self.quiet_request = until - now
             return
-        if ego.quiet:
+        if not suspect:
             return
-        if self._escalated(ego.coarse, now) and sum(self._recent_near) < 2:
+        cause = ego.why or "?"
+        if self._escalated(cause, now) and sum(self._recent_near) < 2:
             return
-        self._quiet_episode = [ego.coarse, now, now + c.quiet_s, False]
+        self._quiet_episode = [cause, now, now + c.quiet_s, False]
         self.quiet_request = c.quiet_s
         self.quiet_started += 1
 
+    def _quiet_stopped(self) -> None:
+        """A stop: the open quiet episode, and those that ended within the grace before it,
+        found a person."""
+
+        if self._quiet_episode is not None:
+            self._quiet_episode[3] = True
+        for ep in self._quiet_scoring:
+            ep[3] = True
+
     def _close_quiet(self, now: float) -> None:
         ep = self._quiet_episode
-        if ep is None or now <= ep[2]:
-            return
-        self._quiet_episode = None
-        self._quiet_outcomes.setdefault(ep[0], deque(maxlen=_QUIET_PRECISION_N)).append(
-            (now, bool(ep[3])))
+        if ep is not None and now > ep[2]:
+            self._quiet_episode = None
+            self._quiet_scoring.append(ep)
+        while self._quiet_scoring and now > self._quiet_scoring[0][2] + _QUIET_SCORE_GRACE_S:
+            ep = self._quiet_scoring.popleft()
+            self._quiet_outcomes.setdefault(ep[0], deque(maxlen=_QUIET_PRECISION_N)).append(
+                (now, bool(ep[3])))
 
-    def _escalated(self, key: str, now: float) -> bool:
-        outcomes = self._quiet_outcomes.get(key)
+    def _escalated(self, cause: str, now: float) -> bool:
+        outcomes = self._quiet_outcomes.get(cause)
         if not outcomes or len(outcomes) < _QUIET_PRECISION_N:
             return False
         if now - outcomes[-1][0] > _QUIET_PRECISION_DECAY_S:
             outcomes.clear()
             return False
-        return not any(ducked for _t, ducked in outcomes)
+        return not any(stopped for _t, stopped in outcomes)
 
     def _ctx_selfcheck(self, key: str, dt: float, near: bool) -> None:
         """Per motor context: one where near reads pass 30% of 10 s of robot speech counts
@@ -769,7 +829,10 @@ class VoiceDucker:
     """Turns the robot's voice stream down and back up with wpctl, from its own thread so
     a 0.1 s wpctl call never holds up a chip read. Never raises.
 
-    ``set_target`` is latest-wins. ``restore_now`` is synchronous, for shutdown and start.
+    ``set_target`` is latest-wins, a step. ``ramp_to`` glides there over a time instead (the
+    natural voice), in as many wpctl steps as fit, each set to where the glide is by then, so
+    it ends on time however slow wpctl is. ``restore_now`` is synchronous, for shutdown and
+    start.
     """
 
     def __init__(self, node_name: str = DEFAULT_DUCK_NODE, *, marker: Optional[str] = DEFAULT_MARKER,
@@ -786,6 +849,10 @@ class VoiceDucker:
         self._apply_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._closed = False
+        # The glide under way (ramp_to): from, start time, length; every request bumps _gen,
+        # which ends a glide it supersedes.
+        self._ramp: Optional[tuple[float, float, float]] = None
+        self._gen = 0
 
     @property
     def ducked(self) -> bool:
@@ -801,10 +868,24 @@ class VoiceDucker:
 
     # -- requests ------------------------------------------------------------------------
     def set_target(self, volume: float) -> None:
+        self._request(volume, None)
+
+    def ramp_to(self, volume: float, seconds: float) -> None:
+        """Glide to ``volume`` over ``seconds`` (linear in wpctl's cubic volume, so a fade
+        out falls slowly first, then fast, as a voice trailing off). 0 s: a step."""
+
+        self._request(volume, seconds if seconds and seconds > 0 else None)
+
+    def _request(self, volume: float, seconds: Optional[float]) -> None:
         with self._cv:
             if self._closed:
                 return
             self._target = volume
+            self._gen += 1
+            self._ramp = None
+            if seconds is not None:
+                start = self._applied if self._applied is not None else self.base
+                self._ramp = (start, time.monotonic(), float(seconds))
             if self._thread is None:
                 self._thread = threading.Thread(target=self._worker, name="barge-duck",
                                                 daemon=True)
@@ -823,6 +904,8 @@ class VoiceDucker:
 
         with self._cv:
             self._target = _FULL_VOLUME
+            self._gen += 1
+            self._ramp = None
         return self._apply(_FULL_VOLUME)
 
     def close(self) -> None:
@@ -842,11 +925,35 @@ class VoiceDucker:
                     self._cv.wait(1.0)
                 if self._closed:
                     return
-                target = self._target
-            if not self._apply(target):
+                target, ramp, gen = self._target, self._ramp, self._gen
+            ok = self._glide(target, ramp, gen) if ramp is not None else self._apply(target)
+            if not ok:
                 # No node (yet) or wpctl failed: try again shortly rather than spin.
                 with self._cv:
+                    self._ramp = None
                     self._cv.wait(0.5)
+
+    def _glide(self, target: float, ramp: tuple[float, float, float], gen: int) -> bool:
+        start, began, length = ramp
+        if abs(target - start) < 0.005:
+            return self._apply(target)
+        call_s = _RAMP_STEP_S           # how long a wpctl call takes, as last measured
+        while True:
+            # The level the glide is at when this step lands.
+            u = (time.monotonic() + call_s - began) / length
+            level = target if u >= 1.0 else start + (target - start) * max(0.0, u)
+            sent = time.monotonic()
+            if not self._apply(level):
+                return False
+            call_s = min(0.2, time.monotonic() - sent)
+            if u >= 1.0:
+                return True
+            with self._cv:
+                if self._gen != gen or self._closed:
+                    return True             # superseded: the next request takes over
+                self._cv.wait(_RAMP_STEP_S)
+                if self._gen != gen or self._closed:
+                    return True
 
     def _apply(self, volume: float) -> bool:
         with self._apply_lock:
@@ -988,12 +1095,22 @@ class BargeWatcher:
         self.clock = clock
         # The ego layer (hostapp/ego_noise.py), or None (EMORI_BARGE_EGO off: exactly the
         # rule above, nothing else is created or read). With it, both rules see every read:
-        # the one that acts is ``detector``, the other only logs what it would do.
+        # the one that acts is ``detector``, the other only logs what it would do. ``on``
+        # acts only with the player's quiet mode wired (the player registers it before the
+        # hub builds this watcher); without it the ego rule only observes.
         if ego is _EGO_FROM_ENV:
-            ego = (ego_noise.EgoLayer.from_env(room_cap=self.config.room_cap,
-                                               quiet_q_max=self.config.quiet_q_max)
+            ego = (ego_noise.EgoLayer.from_env(room_cap=self.config.room_cap)
                    if mode != OFF else None)
         self.ego = ego
+        if ego is not None and ego.mode == ego_noise.EGO_ON and not ego.acting:
+            log.warning("[BARGE] EMORI_BARGE_EGO=on but the player has no quiet mode: the ego "
+                        "layer only observes")
+        # The natural voice: a soft, ramped duck and a stop that fades out. Unset: on exactly
+        # when the ego layer acts, so with the flags unset every volume move is today's.
+        self.natural = (self.config.natural if self.config.natural is not None
+                        else ego is not None and ego.acting)
+        # The voice was faded out for a stop (natural): the page gets a shorter grace.
+        self._faded = False
         self.detector = BargeDetector(self.config)
         self.shadow: Optional[BargeDetector] = None
         self._ego_det: Optional[BargeDetector] = None
@@ -1016,6 +1133,12 @@ class BargeWatcher:
         self._episode: Optional[list] = None
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+
+    @property
+    def ego_acting(self) -> bool:
+        """The ego rule decides (fixed when the watcher is built)."""
+
+        return self._ego_det is not None and self._ego_det is self.detector
 
     # -- lifecycle -------------------------------------------------------------------------
     def start(self) -> None:
@@ -1043,6 +1166,9 @@ class BargeWatcher:
 
     def _duck_level(self) -> float:
         base = self.config.voice_volume if self.mode == ON else 1.0
+        if self.natural:
+            # wpctl's volume is cubic: an amplitude ratio r is a volume ratio r ** (1/3).
+            return round(base * 10.0 ** (-self.config.soft_duck_db / 60.0), 2)
         return round(base * self.config.duck_volume, 2)
 
     def stop(self) -> None:
@@ -1102,10 +1228,12 @@ class BargeWatcher:
             self.counters.disabled_sessions += 1
         # After a stop the voice stays ducked until the reply has ended; a page that did
         # not stop it (no barge_v1, an old build) gets the voice back after the grace.
+        grace = self.config.stop_fade_grace_s if self._faded else self.config.stop_grace_s
         if self._stopped_at is not None and (
-                not voice or now - self._stopped_at > self.config.stop_grace_s):
+                not voice or now - self._stopped_at > grace):
             self._stopped_at = None
-            self._restore()
+            self._faded = False
+            self._restore(ramp=voice)
         if action is not None and action != QUIET:
             self._act(action, now, reading, ego_read)
         return action
@@ -1123,7 +1251,7 @@ class BargeWatcher:
             except Exception:  # noqa: BLE001 - no motion view: full credit, today's rule
                 log.debug("ego read failed", exc_info=True)
         view = ego_read if ego_read is not None else _NO_EGO_READ
-        if ego.acting:
+        if self.ego_acting:
             action = ego_det.feed(now, reading, speaking, face, motion, ego=view)
             other = shadow.feed(now, reading, speaking, face, motion)
             name = "today's rule"
@@ -1140,22 +1268,23 @@ class BargeWatcher:
         if other in (DUCK, RELEASE, STOP):
             self.counters.shadow[other] = self.counters.shadow.get(other, 0) + 1
             self._shadow_seen.append((now, other))
-            log.warning("[BARGE] %s would %s (ctx %s, q %.2f, credit %.2f)", name, other,
-                        view.key, view.q, ego_det._run_credit)
+            log.warning("[BARGE] %s would %s (ctx %s, %s, q %.2f, credit %.2f)", name, other,
+                        view.key, "suspect " + view.why if view.suspect else "quiet", view.q,
+                        ego_det._run_credit)
         return action, ego_read
 
     def _quiet(self, now: float, seconds: float, fresh: bool, view) -> None:
         """Ask the body to go quiet (``on``, the page able to stop a reply) or say it would."""
 
-        acting = self.ego.acting and self.mode == ON and self._page_can_stop
+        acting = self.ego_acting and self.mode == ON and self._page_can_stop
         ok = acting and self.ego.motion.quiet_motion(seconds)
         if not fresh:
             return
         self.counters.quiet += 1
         if acting and not ok:
             self.counters.quiet_refused += 1
-        log.warning("[BARGE] %squiet %.1f s (ctx %s, q %.2f)%s", "" if acting else "would ",
-                    seconds, view.key, view.q,
+        log.warning("[BARGE] %squiet %.1f s (ctx %s, suspect %s)%s", "" if acting else "would ",
+                    seconds, view.key, view.why or "-",
                     " (no quiet mode)" if acting and not ok else "")
 
     def _session_edge(self, live: bool) -> None:
@@ -1172,6 +1301,7 @@ class BargeWatcher:
                 self.drop_stop()
             except Exception:  # noqa: BLE001
                 log.debug("could not drop a stale barge", exc_info=True)
+        self._faded = False
         if self.mode == ON:
             self.ducker.restore()
 
@@ -1189,7 +1319,7 @@ class BargeWatcher:
             self.counters.stops += 1
         acting = self.mode == ON and self._page_can_stop
         ego_note = ""
-        if self.ego is not None and self.ego.acting:
+        if self.ego_acting:
             view = ego_read if ego_read is not None else _NO_EGO_READ
             ego_note = (f" ctx {view.key} q {view.q:.2f} credit "
                         f"{self.detector._run_credit:.2f}")
@@ -1200,17 +1330,26 @@ class BargeWatcher:
         if not acting:
             return
         if action == DUCK:
-            self.ducker.duck(self._duck_level())
+            if self.natural:
+                self.ducker.ramp_to(self._duck_level(), self.config.duck_ramp_s)
+            else:
+                self.ducker.duck(self._duck_level())
         elif action == RELEASE:
-            self._restore()
+            self._restore(ramp=True)
         elif action == STOP:
             self._stopped_at = now
+            if self.natural:
+                # The learner hears the robot trail off, not a cut: the voice fades on the
+                # loopback after its delay while the page, told at once, stops the reply.
+                self._faded = True
+                self.ducker.ramp_to(0.0, self.config.stop_fade_s)
             try:
                 self.send_stop()
             except Exception:  # noqa: BLE001
                 log.warning("[BARGE] the stop could not be queued", exc_info=True)
                 self._stopped_at = None
-                self._restore()
+                self._faded = False
+                self._restore(ramp=True)
 
     def _note_read(self, now: float, reading: Optional[ChipReading], action: Optional[str],
                    ego_read=None) -> None:
@@ -1279,7 +1418,8 @@ class BargeWatcher:
         elif stage == "barge-skipped":
             self.counters.skipped_by_page += 1
             self._stopped_at = None
-            self._restore()
+            self._faded = False
+            self._restore(ramp=True)
         elif stage == "barge-cut":
             self.counters.cut_by_page += 1
 
@@ -1306,9 +1446,15 @@ class BargeWatcher:
             return None
         return None if age is None else round(float(age), 2)
 
-    def _restore(self) -> None:
+    def _restore(self, ramp: bool = False) -> None:
+        """The voice back to its level. ``ramp``: it may still be playing, so the natural
+        voice glides back up; otherwise a step, as always."""
+
         if self.mode == ON and self.ducker.ducked:
-            self.ducker.restore()
+            if ramp and self.natural and self.config.duck_ramp_s > 0:
+                self.ducker.ramp_to(self.ducker.base, self.config.duck_ramp_s)
+            else:
+                self.ducker.restore()
 
     def status(self) -> dict:
         c = self.counters
@@ -1325,7 +1471,8 @@ class BargeWatcher:
 
     def _ego_status(self) -> dict:
         c = self.counters
-        return {"mode": self.ego.mode, "model": self.ego.model.source,
+        return {"mode": self.ego.mode, "acting": self.ego_acting, "model": self.ego.source,
+                "natural_voice": self.natural,
                 "quiet_mode": self.ego.motion.quiet_available,
                 "room_rate": round(self.ego.room.rate, 4),
                 "quiet": c.quiet, "quiet_refused": c.quiet_refused,

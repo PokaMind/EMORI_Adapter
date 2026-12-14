@@ -2,9 +2,11 @@
 
 Barge-in heard a voice the motors could explain and asks the body to go quiet for a moment,
 so the next chip reads can be judged with the antennas still. The player then keeps every
-move's head part, holds the antennas and body yaw, softens cartoon accents, skips
-antenna-only moves -- and never ends the batch or sends a settle of its own: the plan keeps
-its timing and carries on from where its clock is when quiet mode lapses. A recorded move is
+move's head part, slowed under EMORI_BARGE_QUIET_HEAD_DPS (the move keeps its time, its
+amplitude shrinks: the head goes on moving gently, never frozen), holds the antennas and body
+yaw, softens cartoon accents, skips antenna-only moves -- and never ends the batch or sends a
+settle of its own: the plan keeps its timing and carries on from where its clock is when
+quiet mode lapses. A recorded move is
 cut, and the head turns back (slowly, head only) to where it last saw the face.
 
 With the flags unset none of this exists: no handler, nothing quieted, the client gets the
@@ -32,7 +34,8 @@ from test_robot_player_voice import ScriptedVoice
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in ("EMORI_BARGE_EGO", "EMORI_BARGE_QUIET", "EMORI_BARGE_EGO_MODEL"):
+    for name in ("EMORI_BARGE_EGO", "EMORI_BARGE_QUIET", "EMORI_BARGE_EGO_MODEL",
+                 "EMORI_BARGE_QUIET_HEAD_DPS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(RobotPlayer, "_WAKE_SETTLE_S", 0.01)
     ego_noise.reset_shared_motion()
@@ -189,6 +192,72 @@ def test_quiet_keeps_the_head_holds_antennas_and_body_and_keeps_the_plans_time(q
         times = [t for t, _ in client.applied]
         assert times[1] - times[0] >= 0.37
         assert times[0] - t0 < 0.15
+    finally:
+        player.stop()
+
+
+def _swing(yaw: float, reason: str, d: float = 0.2) -> MotionIntent:
+    return MotionIntent(kind="goto", head=HeadPose(yaw=yaw, pitch=2.0), antennas=(0.8, -0.8),
+                        duration=d, interpolation="cartoon", reason=reason)
+
+
+def _span(a: HeadPose, b: HeadPose) -> float:
+    return math.dist((a.roll, a.pitch, a.yaw), (b.roll, b.pitch, b.yaw))
+
+
+def test_quiet_slows_every_head_move_under_the_cap_and_keeps_it_moving(quiet_on):
+    player, client = _player()
+    try:
+        # Talking-beat yaw swings: 24 deg in 0.2 s (120 deg/s) as authored.
+        player.submit([_swing(0.0, "start", d=0.1)])
+        assert _wait(lambda: len(client.applied) == 1)
+        player.quiet_motion(5.0)
+        t0 = time.monotonic()
+        plan = [_swing(12.0, "a"), _swing(-12.0, "b"), _swing(12.0, "c"), _swing(-12.0, "d")]
+        player.submit(plan)
+        assert _wait(lambda: len(client.applied) == 5)
+        sent = [i for _, i in client.applied]
+        heads = [i.head for i in sent]
+        for prev, cur, it in zip(heads, heads[1:], sent[1:]):
+            assert _span(prev, cur) <= 15.0 * it.duration + 1e-6       # <= 15 deg/s mean
+            assert _span(prev, cur) > 1.0                               # moving, not frozen
+            assert it.interpolation == "ease_in_out" and it.duration == 0.2
+            assert it.antennas is None and it.body_yaw is None
+        # the head swings the way the plan does, smaller
+        assert heads[1].yaw > heads[2].yaw < heads[3].yaw > heads[4].yaw
+        # the plan's time is the plan's
+        times = [t for t, _ in client.applied[1:]]
+        assert times[-1] - t0 == pytest.approx(0.6, abs=0.3)      # not held for quiet mode (5 s)
+    finally:
+        player.stop()
+
+
+def test_the_cap_starts_from_where_the_poll_saw_the_head_and_respects_the_lift(quiet_on,
+                                                                              monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_QUIET_HEAD_DPS", "10")
+    player, client = _player()
+    motion = ego_noise.shared_motion()
+    try:
+        player.pitch_lift = lambda: 5.0
+        # Nothing sent yet: the head as polled, lifted 5 deg by the face-height lift.
+        motion.note_pose(time.monotonic(), (0.0, math.radians(5.0), 0.0))
+        player.quiet_motion(5.0)
+        player.submit([MotionIntent(kind="goto", head=HeadPose(pitch=10.0), duration=0.3,
+                                    reason="nod")])
+        assert _wait(lambda: len(client.applied) == 1)
+        sent = client.applied[0][1]
+        assert sent.head.pitch == pytest.approx(3.0 + 5.0)     # 10 deg/s x 0.3 s, then lifted
+    finally:
+        player.stop()
+
+
+def test_out_of_quiet_mode_the_head_moves_as_authored(quiet_on):
+    player, client = _player()
+    try:
+        plan = [_swing(0.0, "start", d=0.1), _swing(12.0, "a"), _swing(-12.0, "b")]
+        player.submit(plan)
+        assert _wait(lambda: len(client.applied) == 3)
+        assert all(a is b for (_, a), b in zip(client.applied, plan))
     finally:
         player.stop()
 

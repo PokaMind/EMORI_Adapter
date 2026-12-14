@@ -495,6 +495,10 @@ class RobotPlayer:
     _quiet_until = 0.0
     _quiet_owed: Optional["_QuietOwed"] = None
     _quiet_style: Optional[str] = None
+    # Quiet mode's cap on a head move's mean speed (deg/s), and the head the hub last sent
+    # (as authored, before the face-height lift): where the next capped move starts from.
+    _quiet_head_dps = ego_noise.DEFAULT_QUIET_HEAD_DPS
+    _head_ref: Optional[HeadPose] = None
     # Set by a batch while quiet mode is on: pays what it held once quiet mode lapses
     # (see ``_play_batch``); None otherwise, so a wait never looks at quiet mode.
     _owed_payer: Optional[Callable[[], None]] = None
@@ -514,14 +518,17 @@ class RobotPlayer:
         if self._ego is not None and voice is not None:
             self._ego.set_voice_level(lambda: float(getattr(voice, "level", 0.0) or 0.0))
         # Quiet mode (EMORI_BARGE_QUIET, with the ego layer on): until ``_quiet_until`` every
-        # move keeps its head part with the antennas and body yaw held (``hold``: the head
-        # beats too), checked before each intent and in a recorded move's wait -- never by
-        # ending the batch. ``_quiet_owed``: what a held move left unplayed, and the batch
-        # (its guard) that held it; see ``_pay_quiet_owed`` for when, and how, it is paid.
+        # move keeps its head part, slowed under _quiet_head_dps, with the antennas and body
+        # yaw held (``hold``: the head beats too), checked before each intent and in a
+        # recorded move's wait -- never by ending the batch. ``_quiet_owed``: what a held move
+        # left unplayed, and the batch (its guard) that held it; see ``_pay_quiet_owed`` for
+        # when, and how, it is paid.
         self._quiet_until = 0.0
         self._quiet_owed = None
         self._quiet_style = ego_noise.quiet_style() if self._ego is not None else None
         if self._quiet_style is not None:
+            self._quiet_head_dps = ego_noise.quiet_head_dps()
+            self._head_ref = None
             self._ego.set_quiet_handler(self.quiet_motion)
         self._sync = motion_sync_enabled()
         self._voice_end_s = self._VOICE_END_S if self._sync else self._OLD_VOICE_END_S
@@ -676,7 +683,48 @@ class RobotPlayer:
             return None
         if it.interpolation == "cartoon":
             update["interpolation"] = "ease_in_out"
+        head = self._capped_head(it)
+        if head is not it.head:
+            update["head"] = head
         return it.model_copy(update=update) if update else it
+
+    def _capped_head(self, it):
+        """``it``'s head, moved at most _quiet_head_dps (mean, deg/s) from where the head
+        is: the move keeps its time and direction, its amplitude shrinks. The head keeps
+        moving gently, never a freeze, and stays under the speed barge-in judges as quiet."""
+
+        head = it.head
+        cap = float(self._quiet_head_dps or 0.0)
+        ref = self._head_ref
+        if ref is None:
+            ref = self._measured_head_ref(head)
+        if ref is None or cap <= 0:
+            return head
+        span = math.sqrt((head.roll - ref.roll) ** 2 + (head.pitch - ref.pitch) ** 2
+                         + (head.yaw - ref.yaw) ** 2)
+        limit = cap * max(0.0, float(it.duration or 0.0))
+        if span <= limit or span <= 0:
+            return head
+        f = limit / span
+        return HeadPose(**{k: getattr(ref, k) + (getattr(head, k) - getattr(ref, k)) * f
+                           for k in ("x", "y", "z", "roll", "pitch", "yaw")})
+
+    def _measured_head_ref(self, head):
+        """Where the poll last saw the head (the lift taken off), as an authored pose, when the
+        hub has not sent one since quiet mode began to count."""
+
+        ego = self._ego
+        now_rpy = ego.head_now() if ego is not None else None
+        if now_rpy is None:
+            return None
+        lift = 0.0
+        if self.pitch_lift is not None:
+            try:
+                lift = float(self.pitch_lift())
+            except Exception:  # noqa: BLE001
+                lift = 0.0
+        return HeadPose(x=head.x, y=head.y, z=head.z, roll=now_rpy[0],
+                        pitch=now_rpy[1] - lift, yaw=now_rpy[2])
 
     def _clear_owed(self, it) -> None:
         """A move played in full: the joints it commands owe nothing any more."""
@@ -1029,7 +1077,12 @@ class RobotPlayer:
                 it = quiet_it
             elif self._quiet_owed is not None:
                 self._clear_owed(it)
+            if (self._quiet_style is not None and getattr(it, "head", None) is not None
+                    and getattr(it, "kind", "") in ("goto", "set_target", "look_at")):
+                self._head_ref = it.head
             it = self._lifted(it)
+        elif self._quiet_style is not None and getattr(it, "head", None) is not None:
+            self._head_ref = None       # a raw pose carries the lift: look the head up again
         started = time.monotonic()
         motion_trace.set_tag(plan, index)
         try:
