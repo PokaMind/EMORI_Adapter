@@ -1295,11 +1295,15 @@ every read, today's acts, the ego layer logs "[BARGE] would quiet ..." and "ego 
 else it only observes. Quiet mode is asked only while the page can stop a reply (barge_v1).
 QUIET (the robot player, hostapp/driver.py): 1/on = while quiet, every move keeps its head
 part with antennas and body yaw held (cartoon accents eased), antenna-only moves are skipped,
-the plan keeps its timing and is never ended early or settled by quiet mode; a held settle's
-antennas are sent once quiet mode lapses. A recorded move is cut (or not started) and its
+the plan keeps its timing and is never ended early or settled by quiet mode. When quiet mode
+lapses during the settle's hold and the robot's voice still goes on, the held joints go back
+together (0.5 s); once the voice has ended (the learner may have the mic) the antennas and body
+yaw stay parked and a held head (hold) is replayed head only, as authored. Nothing held is
+sent after its batch lost the robot, once a newer batch starts, or while push-turn owns the
+head. A recorded move is cut (or not started) and its
 time still passes; if that leaves the head over 15 deg off where the node last saw the face,
 and the node does not see it now, the head alone turns back at <= 0.5 rad/s. hold = the
-hub's head beats are held too (the face follower's gaze goes on). Only with EGO observe/on.
+hub's head beats are held too (the face follower's gaze goes on). Only with EGO=on.
 EGO_MODEL: the robot's table (default /home/pollen/.cache/emori/ego_noise.json, measured
 robot-only); without one, a built-in fleet fallback (a cautious placeholder until R1 tables
 exist; a still robot is 0 there). FACE_MOTION_RECENT_S: a face lost while the camera moved

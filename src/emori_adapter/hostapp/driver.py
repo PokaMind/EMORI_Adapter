@@ -397,6 +397,24 @@ def _has_results(results) -> bool:
     return metrics_store.results_recorded(results)
 
 
+class _QuietOwed:
+    """What a move held in quiet mode left unplayed, and the guard of the batch that held it:
+    ``head`` the held intent (``hold`` only; replayed as authored), ``antennas``/``body_yaw``
+    the targets held. Touched by the player thread only."""
+
+    __slots__ = ("guard", "head", "antennas", "body_yaw")
+
+    def __init__(self, guard: Optional[Callable[[], bool]] = None) -> None:
+        self.guard = guard
+        self.head = None
+        self.antennas = None
+        self.body_yaw = None
+
+    @property
+    def empty(self) -> bool:
+        return self.head is None and self.antennas is None and self.body_yaw is None
+
+
 class RobotPlayer:
     """Plays gesture sequences on the robot in a background thread.
 
@@ -464,9 +482,9 @@ class RobotPlayer:
     # shutdown is honoured within one slice, not at the end of a 1.2 s goto.
     _SLICE_S = 0.05
     # Quiet mode (barge-in's ego layer, EMORI_BARGE_QUIET): the longest one request holds
-    # it, the antennas' way back once it lapses, and the head's turn back to the face
-    # after a cut recorded move (only when more than _REAIM_DEG off, at most _REAIM_RAD_S
-    # at the peak of its ease).
+    # it, the held joints' way back once it lapses while the robot's voice still goes on,
+    # and the head's turn back to the face after a cut recorded move (only when more than
+    # _REAIM_DEG off, at most _REAIM_RAD_S at the peak of its ease).
     _QUIET_CAP_S = 10.0
     _QUIET_RESTORE_S = 0.5
     _REAIM_DEG = 15.0
@@ -475,8 +493,12 @@ class RobotPlayer:
     _REAIM_FACE_HELD_S = 0.5
     # Class defaults, so a player built without __init__ (tests) is never quiet.
     _quiet_until = 0.0
-    _quiet_owed: Optional[list] = None
+    _quiet_owed: Optional["_QuietOwed"] = None
     _quiet_style: Optional[str] = None
+    # Set by a batch while quiet mode is on: pays what it held once quiet mode lapses
+    # (see ``_play_batch``); None otherwise, so a wait never looks at quiet mode.
+    _owed_payer: Optional[Callable[[], None]] = None
+    _batch_guard: Optional[Callable[[], bool]] = None
 
     def __init__(self, client, *, gravity_comp: bool = False, voice=None) -> None:
         self._client = client
@@ -494,8 +516,8 @@ class RobotPlayer:
         # Quiet mode (EMORI_BARGE_QUIET, with the ego layer on): until ``_quiet_until`` every
         # move keeps its head part with the antennas and body yaw held (``hold``: the head
         # beats too), checked before each intent and in a recorded move's wait -- never by
-        # ending the batch. ``_quiet_owed``: (head, antennas, body yaw) a held move left
-        # unplayed, sent once quiet mode lapses if nothing newer has moved those joints.
+        # ending the batch. ``_quiet_owed``: what a held move left unplayed, and the batch
+        # (its guard) that held it; see ``_pay_quiet_owed`` for when, and how, it is paid.
         self._quiet_until = 0.0
         self._quiet_owed = None
         self._quiet_style = ego_noise.quiet_style() if self._ego is not None else None
@@ -537,6 +559,9 @@ class RobotPlayer:
     # one of them authored around level put a standing learner's face out of the camera for
     # as long as it held (live roleplay, robot 1, 2026-12-13: 15-30 s at a time).
     pitch_lift: Optional[Callable[[], float]] = None
+    # The driver's head_reserved (push-turn selection owns the head), given only with quiet
+    # mode on: a head quiet mode held is never sent while the head is an input device.
+    head_reserved: Optional[Callable[[], bool]] = None
 
     def _lifted(self, it):
         lift_fn = self.pitch_lift
@@ -632,21 +657,21 @@ class RobotPlayer:
         kind = getattr(it, "kind", "")
         if kind not in ("goto", "set_target", "antennas", "look_at"):
             return it
-        owed = self._quiet_owed if self._quiet_owed is not None else [None, None, None]
+        owed = self._quiet_owed
+        if owed is None:
+            owed = _QuietOwed(self._batch_guard)
         hold = self._quiet_style == ego_noise.QUIET_HOLD and kind != "look_at"
         update: dict = {}
-        if it.head is not None:
-            if hold or kind == "antennas":
-                owed[0] = it.head
-            else:
-                owed[0] = None
+        if it.head is not None and kind != "antennas":
+            # The intent itself, so a held head is replayed as authored (its own duration).
+            owed.head = it if hold else None
         if it.antennas is not None:
-            owed[1] = it.antennas
+            owed.antennas = it.antennas
             update["antennas"] = None
         if it.body_yaw is not None:
-            owed[2] = it.body_yaw
+            owed.body_yaw = it.body_yaw
             update["body_yaw"] = None
-        self._quiet_owed = owed if any(v is not None for v in owed) else None
+        self._quiet_owed = None if owed.empty else owed
         if hold or kind == "antennas" or it.head is None:
             return None
         if it.interpolation == "cartoon":
@@ -661,37 +686,78 @@ class RobotPlayer:
                 "goto", "set_target", "antennas", "look_at"):
             return
         if it.head is not None and it.kind != "antennas":
-            owed[0] = None
+            owed.head = None
         if it.antennas is not None and it.kind != "look_at":
-            owed[1] = None
+            owed.antennas = None
         if it.body_yaw is not None and it.kind != "look_at":
-            owed[2] = None
-        if all(v is None for v in owed):
+            owed.body_yaw = None
+        if owed.empty:
             self._quiet_owed = None
 
-    def _pay_quiet_owed(self, plan: int = 0, index: int = 0, *, inside: bool = True) -> None:
-        """Quiet mode lapsed with a held move unplayed (the settle, mostly): send its held
-        joints once, gently. ``inside``: within a batch (the worker restores compliance
-        and the busy flag at its end)."""
+    def _drop_owed(self, why: str) -> None:
+        if self._quiet_owed is not None:
+            self._quiet_owed = None
+            motion_trace.emit("quiet_owed_drop", why=why)
+
+    def _head_reserved_now(self) -> bool:
+        predicate = self.head_reserved
+        if predicate is None:
+            return False
+        try:
+            return bool(predicate())
+        except Exception:  # noqa: BLE001 - unknown: treat the head as taken
+            return True
+
+    def _pay_quiet_owed(self, plan: int = 0, index: int = 0, *, inside: bool = True,
+                        speaking: bool = False) -> None:
+        """Quiet mode lapsed with a held move unplayed (the settle, mostly): pay it once.
+
+        Only the batch that held it pays it, while that batch still owns the robot (its
+        guard; a newer batch drops it at pickup). ``speaking``: that batch's voice is still
+        going on -- the held joints go back together, gently. Otherwise the learner may have
+        the mic: the antennas and body yaw stay where they are (what holding motion while
+        listening wants; the next sentence's first beat moves them) and a head ``hold`` held
+        is replayed head only, as authored -- never while push-turn owns the head.
+        ``inside``: within a batch (the worker restores compliance and busy at its end)."""
 
         owed = self._quiet_owed
         if owed is None or self.quiet or self._stop.is_set():
             return
         self._quiet_owed = None
-        head, antennas, body = owed
-        intent = MotionIntent(kind="goto", head=head, antennas=antennas, body_yaw=body,
-                              duration=self._QUIET_RESTORE_S, interpolation="ease_in_out",
-                              reason="quiet restore")
+        if owed.guard is not None and not self._guard_allows(owed.guard):
+            motion_trace.emit("quiet_owed_drop", why="revoked")
+            return
+        head_it = owed.head
+        if head_it is not None and self._head_reserved_now():
+            motion_trace.emit("quiet_owed_drop", why="head_reserved")
+            head_it = None
+        if speaking and inside:
+            if head_it is None and owed.antennas is None and owed.body_yaw is None:
+                return
+            intent = MotionIntent(kind="goto", head=head_it.head if head_it is not None else None,
+                                  antennas=owed.antennas, body_yaw=owed.body_yaw,
+                                  duration=self._QUIET_RESTORE_S, interpolation="ease_in_out",
+                                  reason="quiet restore")
+        else:
+            if owed.antennas is not None or owed.body_yaw is not None:
+                motion_trace.emit("quiet_owed_drop", why="voice_ended")
+            if head_it is None:
+                return
+            interpolation = head_it.interpolation
+            if interpolation == "cartoon":
+                interpolation = "ease_in_out"
+            intent = MotionIntent(kind="goto", head=head_it.head, duration=head_it.duration,
+                                  interpolation=interpolation, reason="quiet restore")
         if not inside:
             with self._motion_state_lock:
                 self._motion_active.set()
         try:
             self._apply_traced(intent, plan, index)
-        except Exception:  # noqa: BLE001 - a lost restore leaves the antennas parked, no more
+        except Exception:  # noqa: BLE001 - a lost restore leaves the joints parked, no more
             pass
         if not inside:
-            if head is not None and self._gravity_comp:
-                self._stop.wait(self._QUIET_RESTORE_S)
+            if intent.head is not None and self._gravity_comp:
+                self._stop.wait(float(intent.duration or self._QUIET_RESTORE_S))
             self._assert_compliant()
             self._clear_busy_if_idle()
 
@@ -904,6 +970,9 @@ class RobotPlayer:
         while True:
             if self._revoked(guard):
                 return True
+            payer = self._owed_payer
+            if payer is not None and self._quiet_owed is not None and not self.quiet:
+                payer()
             if ended is not None and ended():
                 return False
             remaining = deadline - time.monotonic()
@@ -996,6 +1065,12 @@ class RobotPlayer:
         n = len(intents)
         if n == 0:
             return False
+        quiet_mode = self._quiet_style is not None
+        if quiet_mode:
+            # What an earlier batch held is its own: this batch's moves take over from it.
+            self._drop_owed("next_batch")
+            self._batch_guard = guard
+            self._owed_payer = None
         # A batch with no plan id is not a sentence's: the greeting, a cycle's motion, a settle.
         tap = self.plan_events if plan else None
         plan_started = False
@@ -1046,6 +1121,11 @@ class RobotPlayer:
                 return True
             return (voice is not None and voice_seen
                     and voice.silent_for_s() >= self._voice_end_s)
+
+        def speaking() -> bool:
+            # This batch's voice is still going on (quiet mode's restore is sent only then).
+            return (voice is not None and voice_seen
+                    and voice.silent_for_s() < self._voice_end_s)
 
         i = 0
         while i < n:
@@ -1217,6 +1297,10 @@ class RobotPlayer:
                 pass
             if it.kind in ("goto", "look_at", "set_target", "antennas", "wake_up"):
                 moved = True
+                if quiet_mode and i == n - 1:
+                    # Quiet mode lapsing during the settle's hold: pay what was held.
+                    self._owed_payer = lambda: self._pay_quiet_owed(plan, n - 1,
+                                                                    speaking=speaking())
                 # The last move of a plan holds on through the voice's end, because it is the
                 # settle. A batch that gives way still has to give way during it.
                 if self._pace_wait(it, guard, voice, speech_batch,
@@ -1264,8 +1348,13 @@ class RobotPlayer:
                     linger_until = time.monotonic() + self._LINGER_S
                     continue
                 if self._quiet_owed is not None:
-                    self._pay_quiet_owed(plan, n - 1)
+                    self._pay_quiet_owed(plan, n - 1, speaking=speaking())
                 self._stop.wait(self._SLICE_S)
+        if quiet_mode:
+            self._owed_payer = None
+            if self._revoked(guard):
+                # Its owner took the robot back: nothing it held is sent.
+                self._drop_owed("revoked")
         if tap is not None or motion_trace.enabled():
             outcome, skip_reason = batch_outcome(n, issued, no_voice=no_voice, voice_cut=voice_cut,
                                                  preempted=recorded_preempted,
@@ -1837,6 +1926,12 @@ class LiveDriver:
             try:
                 self.player.pitch_lift = self.face_height_offset
             except AttributeError:      # a player double that refuses new attributes
+                pass
+        if isinstance(getattr(self.player, "_quiet_style", None), str):
+            # Quiet mode on: a head it held is not sent while push-turn owns the head.
+            try:
+                self.player.head_reserved = self.head_reserved
+            except AttributeError:
                 pass
         self._bcfg = behavior_config
         self._tcfg = translation_config

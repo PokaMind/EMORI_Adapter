@@ -19,6 +19,7 @@ import time
 
 import pytest
 
+from emori_adapter.behavior import repertoire as R
 from emori_adapter.hostapp import ego_noise
 from emori_adapter.hostapp.barge_in import ON, QUIET, BargeConfig, BargeWatcher, ChipReading
 from emori_adapter.hostapp.driver import LiveDriver, RobotPlayer
@@ -192,23 +193,182 @@ def test_quiet_keeps_the_head_holds_antennas_and_body_and_keeps_the_plans_time(q
         player.stop()
 
 
-def test_a_held_settle_is_sent_once_quiet_mode_lapses(quiet_on):
+def test_a_held_settles_antennas_stay_parked_when_no_voice_goes_on(quiet_on):
+    # No voice is still speaking when quiet mode lapses: the learner may have the mic, so
+    # the held antennas and body yaw are not sent (the next sentence's beats move them).
     player, client = _player()
     try:
         player.quiet_motion(0.5)
         player.submit([_beat(1.0, d=0.05), _beat(0.0, d=0.05, antennas=(0.1, -0.1), body=0.0,
                                                   reason="settle")])
+        assert _wait(lambda: len(client.applied) == 2)
+        assert _wait(lambda: not player.quiet)
+        time.sleep(0.4)
+        assert "quiet restore" not in _reasons(client)
+        assert all(i.antennas is None and i.body_yaw is None for _, i in client.applied)
+        assert player._quiet_owed is None
+    finally:
+        player.stop()
+
+
+def test_a_held_settle_is_restored_when_quiet_lapses_while_the_voice_still_goes_on(
+        quiet_on, monkeypatch):
+    # The plan's estimate ran out (sustain capped) while the robot is still speaking: the
+    # settle was held, and quiet mode lapses during its hold with the voice going on.
+    monkeypatch.setattr(RobotPlayer, "_SUSTAIN_MAX_S", 0.2)
+    voice = ScriptedVoice()
+    player, client = _player(voice)
+    try:
+        plan = [MotionIntent(kind="goto", head=HeadPose(pitch=1.0), antennas=(0.6, -0.6),
+                             duration=0.1, speech=True, reason="beat"),
+                MotionIntent(kind="goto", head=HeadPose(), antennas=(0.1, -0.1), body_yaw=0.0,
+                             duration=2.0, speech=True, reason="cue settle")]
+        player.quiet_motion(0.8)
+        player.submit(plan)
+        voice.speak()
         assert _wait(lambda: "quiet restore" in _reasons(client))
-        restore_at, restore = client.applied[-1]
-        assert restore.reason == "quiet restore"
-        assert restore.head is None and restore.antennas == (0.1, -0.1) and restore.body_yaw == 0.0
+        restore_at, restore = next((t, i) for t, i in client.applied
+                                   if i.reason == "quiet restore")
+        settle = next(i for _, i in client.applied if i.reason == "cue settle")
+        assert settle.antennas is None and settle.body_yaw is None
+        assert restore.antennas == (0.1, -0.1) and restore.body_yaw == 0.0
+        assert restore.head is None
+        assert restore.duration == RobotPlayer._QUIET_RESTORE_S
         assert restore.interpolation == "ease_in_out"
         assert restore_at >= player._quiet_until - 0.01
         time.sleep(0.3)
         assert _reasons(client).count("quiet restore") == 1
+        voice.hush()
+    finally:
+        player.stop()
+
+
+@pytest.mark.parametrize("style", ["1", "hold"])
+def test_no_restore_lands_on_the_learners_open_mic_after_the_quiet_your_turn(monkeypatch,
+                                                                           style):
+    # Review defect 1: quiet mode held the sentence's settle; the voice ended, the mic opened
+    # and the fleet's quiet "your turn" (slow, head only) went out. Nothing may then move the
+    # antennas or the body; a held "your turn" (hold) is replayed head only, as authored.
+    monkeypatch.setenv("EMORI_BARGE_EGO", "on")
+    monkeypatch.setenv("EMORI_BARGE_QUIET", style)
+    player, client = _player()
+    try:
+        assert player.quiet_motion(1.5)
+        player.submit([_beat(5.0, d=0.2), _beat(2.0, antennas=(0.7, -0.7), body=0.0, d=0.3,
+                                                interp="minjerk", reason="cue settle")])
+        time.sleep(0.6)
+        n0 = len(client.applied)
+        player.submit(R.listening_lean(reason="your turn (mic armed, quiet)"))
+        time.sleep(2.0)
+        after = [i for _, i in client.applied[n0:]]
+        assert all(i.antennas is None and i.body_yaw is None for i in after)
+        assert all(i.antennas is None and i.body_yaw is None for _, i in client.applied)
+        if style == "1":
+            assert [i.reason for i in after] == ["your turn (mic armed, quiet)"]
+            assert "quiet restore" not in _reasons(client)
+        else:
+            assert [i.reason for i in after] == ["quiet restore"]
+            lean = after[0]
+            assert lean.head.pitch == pytest.approx(-4.0)
+            assert lean.duration == pytest.approx(0.9) and lean.interpolation == "minjerk"
         assert player._quiet_owed is None
     finally:
         player.stop()
+
+
+def test_nothing_held_is_sent_once_its_batch_has_lost_the_robot(monkeypatch):
+    # Review defect 2: the batch's guard (legacy motion generation, the ROS owner fallback,
+    # shutdown) went false after the batch played: what it held is dropped, never sent.
+    monkeypatch.setenv("EMORI_BARGE_EGO", "on")
+    monkeypatch.setenv("EMORI_BARGE_QUIET", "hold")
+    player, client = _player()
+    owns = {"v": True}
+    try:
+        assert player.quiet_motion(0.8)
+        player.submit([_beat(5.0), _beat(0.0, antennas=(0.7, -0.7), body=0.0, reason="settle")],
+                      guard=lambda: owns["v"])
+        time.sleep(0.6)
+        owns["v"] = False
+        n0 = len(client.applied)
+        assert _wait(lambda: not player.quiet)
+        time.sleep(0.5)
+        assert client.applied[n0:] == []
+        assert player._quiet_owed is None
+    finally:
+        player.stop()
+
+
+def test_a_batch_revoked_while_quiet_drops_what_it_held(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_EGO", "on")
+    monkeypatch.setenv("EMORI_BARGE_QUIET", "hold")
+    player, client = _player()
+    owns = {"v": True}
+    try:
+        assert player.quiet_motion(3.0)
+        player.submit([_beat(5.0, d=0.1), _beat(0.0, d=2.0, reason="settle")],
+                      guard=lambda: owns["v"])
+        assert _wait(lambda: player._quiet_owed is not None
+                     and player._quiet_owed.head is not None
+                     and player._quiet_owed.head.reason == "settle")
+        owns["v"] = False
+        player.wake()
+        assert _wait(lambda: player._quiet_owed is None, 1.0)
+        assert client.applied == []
+    finally:
+        player.stop()
+
+
+def test_a_held_head_is_not_sent_while_push_turn_owns_the_head(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_EGO", "on")
+    monkeypatch.setenv("EMORI_BARGE_QUIET", "hold")
+    player, client = _player()
+    try:
+        player.head_reserved = lambda: True
+        assert player.quiet_motion(0.5)
+        player.submit([_beat(5.0, d=0.1), _beat(0.0, d=0.1, reason="settle")])
+        assert _wait(lambda: not player.quiet)
+        time.sleep(0.4)
+        assert client.applied == [] and player._quiet_owed is None
+    finally:
+        player.stop()
+
+
+def test_a_newer_batch_takes_over_what_an_earlier_one_held(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_EGO", "on")
+    monkeypatch.setenv("EMORI_BARGE_QUIET", "hold")
+    player, client = _player()
+    try:
+        assert player.quiet_motion(0.4)
+        player.submit([_beat(5.0, d=0.1), _beat(0.0, d=0.1, reason="settle")])
+        player.submit([MotionIntent(kind="goto", head=HeadPose(pitch=-4.0), duration=0.05,
+                                    reason="next")])
+        assert _wait(lambda: not player.quiet)
+        time.sleep(0.4)
+        # The second batch was held too and is what is replayed; the first one's settle is not.
+        assert _reasons(client) == ["quiet restore"]
+        assert client.applied[0][1].head.pitch == pytest.approx(-4.0)
+        assert client.applied[0][1].antennas is None and client.applied[0][1].body_yaw is None
+    finally:
+        player.stop()
+
+
+def test_the_driver_gives_the_player_head_reserved_only_with_quiet_mode(monkeypatch):
+    player = LiveDriver(DryRunRobotClient(), fiware_factory=None).player
+    try:
+        assert player.head_reserved is None
+    finally:
+        player.stop()
+    ego_noise.reset_shared_motion()
+    monkeypatch.setenv("EMORI_BARGE_EGO", "on")
+    monkeypatch.setenv("EMORI_BARGE_QUIET", "1")
+    driver = LiveDriver(DryRunRobotClient(), fiware_factory=None)
+    try:
+        assert driver.player.head_reserved is not None
+        assert driver.player.head_reserved() is False
+        driver.set_head_reserved(lambda: True)
+        assert driver.player.head_reserved() is True
+    finally:
+        driver.player.stop()
 
 
 def test_a_beat_after_quiet_mode_moves_the_antennas_itself_and_nothing_is_owed(quiet_on):
@@ -236,8 +396,10 @@ def test_hold_also_holds_the_head_beats_but_not_a_gaze_move(monkeypatch):
                                                        reason="settle")])
         assert _wait(lambda: "quiet restore" in _reasons(client))
         assert _reasons(client) == ["look", "quiet restore"]
+        # No voice goes on: the held settle comes back head only, at its own pace.
         restore = client.applied[-1][1]
-        assert restore.head.pitch == 0.0 and restore.antennas == (0.0, 0.0)
+        assert restore.head.pitch == 0.0 and restore.antennas is None and restore.body_yaw is None
+        assert restore.duration == pytest.approx(0.1) and restore.interpolation == "ease_in_out"
     finally:
         player.stop()
 
