@@ -268,6 +268,11 @@ sudo mkdir -p /opt/emori/models
 sudo cp deploy/ros2/models/face_detection_yunet_2026may.onnx /opt/emori/models/
 sudo chmod 0644 /opt/emori/models/face_detection_yunet_2026may.onnx
 echo "  /opt/emori/models: $(sha256sum /opt/emori/models/face_detection_yunet_2026may.onnx | cut -c1-16)…"
+# Barge-in's speech gate (hostapp/speech_gate.py) reads Silero VAD from the same folder, which
+# the hub container sees at the same path. Without it barge-in never acts (fail safe).
+sudo cp deploy/robot/models/silero_vad.onnx /opt/emori/models/
+sudo chmod 0644 /opt/emori/models/silero_vad.onnx
+echo "  /opt/emori/models: silero_vad.onnx $(sha256sum /opt/emori/models/silero_vad.onnx | cut -c1-16)…"
 # The tee is armed in ONE place, the bridge's own file; readycheck's gaze gate reads the
 # device number there too, so .env needs nothing (EMORI_READYCHECK_ROS_VIDEO_DEVICE only
 # overrides it). The last assignment wins, as in the bridge's EnvironmentFile. The path

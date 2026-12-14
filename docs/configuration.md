@@ -1203,7 +1203,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1235,9 +1235,28 @@ tracker lost blocks: logged as "[BARGE] speech ahead ... but no face for N s".
 GATE wide: the 2026-12-11 rule, the flag OR beam energy over ENERGY with the chip's overall
 direction within SECTOR_DEG. That direction only reads about +-58 deg (45 deg and 90 deg both
 read ~55, behind reads as front), so its sector let nearly anything through.
-With `on`, the voice stream DUCK_NODE plays at VOICE_VOLUME (wpctl): at full speaker volume the
-echo canceller strips most of a person's voice while the robot talks (bench: 2/10 interruptions
-heard at 100 %, 5/10 at 85 %, 19/20 at 75 %), so barge-in needs the quieter voice. DUCK_READS
+Only SPEECH counts (VAD silero, the default since 2026-12-14): the chip's speech flag also rises
+for chairs dragged or squeaking, steps, doors and paper, so a read counts only when a speech
+detector on the microphone (Silero VAD, hostapp/speech_gate.py, MODEL at
+/opt/emori/models/silero_vad.onnx, installed by install.sh) heard speech: at least VAD_FRAMES
+32 ms frames at probability VAD_THRESHOLD or more within VAD_WINDOW_S. Its verdict runs about
+0.25 s behind the chip, so a read with sound ahead waits up to VAD_HOLD_S for it and then
+counts from its own time (an interruption still stops 0.9 s after it began). The detector runs
+only while a session is live (pw-record on the default source, or VAD_SOURCE; about 6 % of one
+CM4 core). No model, no onnxruntime or no capture: barge-in does not act and logs "[BARGE] ...
+speech gate is not running". VAD off: the chip alone decides (chairs and steps ahead then dip
+and stop the robot). Robot 4, 2026-12-14, voice at 100 %, 18 room sounds played in front of it
+(chair scrapes and squeaks, footsteps, a door, claps, knocks, keys, paper, a zip, recorded
+chatter): the chip alone ducked for 16 and stopped for 11; with the speech gate no non-speech
+sound ducked or stopped it, still or moving (only the recorded chatter, speech played from the
+interrupter's spot, did).
+With `on`, the voice stream DUCK_NODE plays at VOICE_VOLUME (wpctl), full by default since
+2026-12-14 (owner: 100 % is barely enough for a room to hear). The echo canceller still strips
+a voice that overlaps the robot's loud syllables, so at full volume an interruption is heard in
+the robot's pauses: robot 4, a persistent interrupter in front (3-5 s of speech), stopped 6/10
+with the head still, 5/10 with calm talking motion, 0/10 with the full talking motion (the
+person is masked while the head moves); 0 backchannels and 0 false stops in every run. (At
+0.75 the 2026-12-11 bench heard 19/20, at 100 % 2/10 without the speech gate.) DUCK_READS
 reads in a row that hear the person turn the voice down to VOICE_VOLUME x DUCK_VOLUME at once.
 A run of speech that has lasted STOP_SPAN_S, with no silence over GAP_S (pauses between words
 keep a sentence whole) and at least STOP_SPEECH_S of it heard as speech, queues the verb
@@ -1252,19 +1271,23 @@ after STOP_GRACE_S if the page said nothing. Never during the spoken goodbye and
 add-on mode. If over 30% of the chip reads taken while the robot speaks hear speech (judged
 once 10 s have been read), barge-in stays off for the rest of that session.
 Every dip is logged when it ends as one line `[BARGE] episode stop|release near_rate= reads=
-face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving (energies in thousands,
-angles in degrees with 90 ahead, moving 1 under the self-motion guard, t from the first speech
-read; a few reads before the dip included).
+face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving/speech (energies in
+thousands, angles in degrees with 90 ahead, moving 1 under the self-motion guard, speech the
+speech gate's verdict 1/0/-, t from the first speech read; a few reads before the dip
+included). A run of sound ahead the gate refused is logged once: "[BARGE] sound ahead (direction
+N deg) is not speech: not ducking".
 Numbers only, never audio.
 on (the default since 2026-12-13, when the owner made robot 1's settings every robot's, barge-in
 included once it was proven there), observe (decide and log "would duck / would stop", touch
 nothing, volume unchanged) or off (also 0, false or no). Needs the voice link; without it, or
 without the mic chip, there is no barge-in. At hub stop the voice goes back to full volume, and a
 duck a crashed run left behind is undone at the next start in every mode. `/api/status`
-reports it under `barge_in` (with `face_blocked`). Takes a restart. Defaults: front, 3e5, 1e4,
+reports it under `barge_in` (with `face_blocked`, `not_speech`, `no_speech_gate` and the
+`speech_gate` status). Takes a restart. Defaults: front, 3e5, 1e4,
 30 deg, voice within 12 deg (EMORI_BARGE_DOA_DEG: the chip's overall direction, which held
-the learner at 88-90 while a phone beside them read 102-126), 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 0.75, 0.9 s, 0.5 s of speech,
-0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output.
+the learner at 88-90 while a phone beside them read 102-126), 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 1.0, 0.9 s, 0.5 s of speech,
+0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output, silero, 0.5, 2 frames, 0.3 s,
+0.6 s hold, /opt/emori/models/silero_vad.onnx, the default source.
 ```
 
 Shipped in `.env.example` as `#EMORI_BARGE_IN=on` (commented out: the code default applies; the tuning values commented out with their defaults).

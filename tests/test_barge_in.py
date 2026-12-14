@@ -621,7 +621,8 @@ def test_the_watcher_tells_the_chip_the_lowest_energy_that_could_count():
 
     chip = _FloorChip()
     w = BargeWatcher(ON, session_live=lambda: True, robot_speaking=lambda: True,
-                     send_stop=lambda: None, config=BargeConfig(), chip=chip, ducker=_Ducker())
+                     send_stop=lambda: None, config=BargeConfig(), chip=chip, ducker=_Ducker(),
+                     vad=_Speech())
     w.tick(0.0)
     assert chip.floor == 1.0e4
 
@@ -634,6 +635,23 @@ class _Chip:
     def read_all(self):
         self.reads += 1
         return self.reading
+
+
+class _Speech:
+    """The speech gate's double: ``speech`` answers ``heard`` (True, False or None)."""
+
+    def __init__(self, heard=True):
+        self.heard = heard
+        self.active: list[bool] = []
+
+    def set_active(self, active):
+        self.active.append(active)
+
+    def speech(self, now=None):
+        return self.heard
+
+    def status(self):
+        return {"available": self.heard is not None}
 
 
 class _Ducker:
@@ -676,7 +694,8 @@ def _watcher(mode=ON, page_can_stop=True, **kw):
     w = BargeWatcher(mode, session_live=lambda: state.live, robot_speaking=lambda: state.voice,
                      send_stop=kw.pop("send_stop", send_stop), drop_stop=drop_stop,
                      face_age=kw.pop("face_age", lambda: 1.0),
-                     config=kw.pop("config", BargeConfig()), chip=chip, ducker=ducker, **kw)
+                     config=kw.pop("config", BargeConfig()), chip=chip, ducker=ducker,
+                     vad=kw.pop("vad", _Speech()), **kw)
     if page_can_stop:
         w.on_page_stage("caps", {"type": "pokamind_emori_dbg", "stage": "caps", "endAck": 1,
                                  "reprompt": 1, "barge": 1})
@@ -698,7 +717,7 @@ def test_on_it_ducks_then_asks_the_page_to_stop():
     actions, t = _ticks(w, t, 20)
     assert DUCK in actions and STOP in actions
     assert state.stops == 1
-    assert "duck 0.45" in ducker.events
+    assert "duck 0.6" in ducker.events
     # The page stopped the reply: the voice ends and the volume comes back up.
     state.voice = False
     chip.reading = _quiet()
@@ -907,8 +926,8 @@ def test_on_plays_the_voice_at_voice_volume_and_dips_relative_to_it():
     w, state, chip, ducker = _watcher()
     w.start()
     w.stop()
-    assert ducker.events[:2] == ["base 0.75", "restore"]
-    assert w._duck_level() == 0.45
+    assert ducker.events[:2] == ["base 1.0", "restore"]
+    assert w._duck_level() == 0.6
 
 
 def test_observe_never_touches_the_volume():
@@ -961,7 +980,7 @@ def test_each_duck_is_logged_with_its_reads_numbers_only(caplog):
     reads = lines[0].split(" ", 6)[6].split()
     assert len(reads) >= 17
     # +t/angle/flag/beam0/beam1/az0/az1/near/moving
-    assert all(len(r.split("/")) == 9 for r in reads)
+    assert all(len(r.split("/")) == 10 for r in reads)
     # a backchannel: logged as a release
     w2, _s2, chip2, _d2 = _watcher()
     caplog.clear()
@@ -970,3 +989,101 @@ def test_each_duck_is_logged_with_its_reads_numbers_only(caplog):
     chip2.reading = _quiet()
     _ticks(w2, t2, 12)
     assert any("[BARGE] episode release" in r.getMessage() for r in caplog.records)
+
+
+# --- the speech gate (2026-12-14): only speech may dip or stop the robot ---------------------
+
+def test_a_sound_ahead_that_is_not_speech_never_ducks_or_stops(caplog):
+    # A chair dragged in front of the robot: the chip reads speech energy ahead with its flag
+    # on, the speech detector hears no speech.
+    w, state, chip, ducker = _watcher(vad=_Speech(False))
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _near()
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.barge_in"):
+        actions, t = _ticks(w, t, 40)
+    assert DUCK not in actions and STOP not in actions
+    assert state.stops == 0 and not any(e.startswith("duck") for e in ducker.events)
+    assert w.counters.not_speech == 1                     # one run, logged once
+    assert sum("is not speech" in r.getMessage() for r in caplog.records) == 1
+    assert w.detector.near_rate == 0.0                    # the self-check never sees it either
+
+
+def test_speech_ahead_still_ducks_then_stops():
+    w, state, chip, ducker = _watcher(vad=_Speech(True))
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _near()
+    actions, _ = _ticks(w, t, 20)
+    assert DUCK in actions and STOP in actions and state.stops == 1
+
+
+def test_speech_without_the_chip_hearing_it_ahead_does_nothing():
+    # Someone talking beside the robot: the detector hears speech, the chip puts it off-front.
+    w, state, chip, ducker = _watcher(vad=_Speech(True))
+    chip.reading = _quiet()
+    actions, _ = _ticks(w, 0.0, 30)
+    assert not any(actions)
+
+
+def test_no_speech_gate_running_means_no_barge_in(caplog):
+    w, state, chip, ducker = _watcher(vad=_Speech(None))
+    _, t = _ticks(w, 0.0, 3)
+    chip.reading = _near()
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.barge_in"):
+        actions, _ = _ticks(w, t, 30)
+    assert not any(actions) and state.stops == 0
+    assert w.counters.no_speech_gate == 1
+    assert any("speech gate is not running" in r.getMessage() for r in caplog.records)
+
+
+def test_the_gate_runs_only_while_a_session_is_live():
+    vad = _Speech(True)
+    w, state, chip, ducker = _watcher(vad=vad)
+    _ticks(w, 0.0, 2)
+    state.live = False
+    _ticks(w, 1.0, 2)
+    state.live = True
+    _ticks(w, 2.0, 2)
+    w.stop()
+    assert vad.active == [True, False, True, False]
+
+
+def test_a_gate_that_turns_speech_on_mid_run_counts_from_then():
+    vad = _Speech(False)
+    w, state, chip, ducker = _watcher(vad=vad)
+    chip.reading = _near()
+    actions, t = _ticks(w, 0.0, 10)
+    assert not any(actions)
+    vad.heard = True                                       # the person's words reach the mic
+    actions, _ = _ticks(w, t, 25)
+    assert actions.index(DUCK) <= 2 and STOP in actions
+
+
+def test_the_status_reports_the_gate():
+    w, *_ = _watcher(vad=_Speech(True))
+    assert w.status()["speech_gate"] == {"available": True}
+    off = BargeWatcher(ON, session_live=lambda: True, robot_speaking=lambda: True,
+                       send_stop=lambda: None, config=BargeConfig(vad="off"), chip=_Chip(),
+                       ducker=_Ducker())
+    assert off.vad is None and off.status()["speech_gate"] == "off"
+
+
+def test_the_gate_is_on_by_default_and_can_be_turned_off(monkeypatch):
+    assert BargeConfig().vad == "silero" and BargeConfig().voice_volume == 1.0
+    monkeypatch.setenv("EMORI_BARGE_VAD", "off")
+    assert BargeConfig.from_env().vad == "off"
+    monkeypatch.setenv("EMORI_BARGE_VAD", "nonsense")
+    assert BargeConfig.from_env().vad == "silero"
+    monkeypatch.setenv("EMORI_BARGE_VAD", "silero")
+    monkeypatch.setenv("EMORI_BARGE_VAD_THRESHOLD", "0.7")
+    monkeypatch.setenv("EMORI_BARGE_VAD_FRAMES", "3")
+    monkeypatch.setenv("EMORI_BARGE_VAD_WINDOW_S", "0.4")
+    cfg = BargeConfig.from_env()
+    assert (cfg.vad_threshold, cfg.vad_min_frames, cfg.vad_window_s) == (0.7, 3, 0.4)
+
+
+def test_with_the_gate_off_the_chip_alone_decides():
+    w, state, chip, ducker = _watcher(config=BargeConfig(vad="off"), vad=_Speech(False))
+    assert w.vad is None
+    chip.reading = _near()
+    actions, _ = _ticks(w, 0.0, 20)
+    assert DUCK in actions and STOP in actions

@@ -73,3 +73,5 @@ voices/
 # HF_HUB_OFFLINE=1), and it is the fixture tests/test_gaze_detector.py loads.
 !deploy/ros2/models/
 !deploy/ros2/models/*.onnx
+!deploy/robot/models/
+!deploy/robot/models/*.onnx
