@@ -55,6 +55,7 @@ from emori_adapter.plan_events import (
 from emori_adapter.behavior import repertoire as R
 from emori_adapter.behavior.cues import sustain_for
 from emori_adapter.hostapp.gestures import GestureDirection
+from emori_adapter.hostapp import ego_noise
 from emori_adapter.hostapp import metrics_store
 from emori_adapter.hostapp.skill_api import motion_owner
 from emori_adapter.hostapp.metrics_store import MetricsStore, get_store
@@ -471,6 +472,11 @@ class RobotPlayer:
         # beats on syllable onsets and settle when the voice stops; without it the
         # player is exactly the fixed-duration sequencer it always was.
         self._voice = voice
+        # Barge-in's ego-noise layer (EMORI_BARGE_EGO; None while off): every move this
+        # player sends, so barge-in knows what the motors were doing behind each chip read.
+        self._ego = ego_noise.shared_motion()
+        if self._ego is not None and voice is not None:
+            self._ego.set_voice_level(lambda: float(getattr(voice, "level", 0.0) or 0.0))
         self._sync = motion_sync_enabled()
         self._voice_end_s = self._VOICE_END_S if self._sync else self._OLD_VOICE_END_S
         self._q: queue.Queue = queue.Queue(maxsize=12)
@@ -790,6 +796,12 @@ class RobotPlayer:
             motion_trace.emit("apply", at=started, plan=plan, i=index, kind=it.kind,
                               reason=it.reason, d=it.duration,
                               ms=round((time.monotonic() - started) * 1000.0))
+        ego = getattr(self, "_ego", None)
+        if ego is not None:
+            try:
+                ego.note_command(it, started, time.monotonic() - started)
+            except Exception:  # noqa: BLE001 - bookkeeping, never a dropped move
+                pass
 
     def _play_batch(self, intents: list, guard, plan: int = 0, mark=None, yields=None) -> bool:
         """Execute one batch; returns True when the robot was commanded to move."""
@@ -945,6 +957,9 @@ class RobotPlayer:
                                   ms=round((time.monotonic() - play_started) * 1000.0))
                 moved = True
                 recorded_refused = recorded_refused or uuid is None
+                if uuid is not None and getattr(self, "_ego", None) is not None:
+                    self._ego.note_recorded(it.move or "", time.monotonic(),
+                                            max(0.5, float(it.duration or 0.5)))
                 if uuid is not None:
                     total = max(0.5, float(it.duration or 0.5))
                     waited = 0.0
@@ -973,6 +988,8 @@ class RobotPlayer:
                     if cut_by:
                         motion_trace.emit("recorded_cut", plan=plan, by=cut_by,
                                           waited=round(waited, 2))
+                        if getattr(self, "_ego", None) is not None:
+                            self._ego.note_recorded_end(time.monotonic())
                         try:
                             stop = getattr(self._client, "stop_recorded_move", None)
                             if callable(stop):
@@ -1751,6 +1768,9 @@ class LiveDriver:
         self.node_face_seen_at: Optional[float] = None
         self.head_fast_at: Optional[float] = None
         self._head_prev: Optional[tuple] = None
+        # Barge-in's ego-noise layer (EMORI_BARGE_EGO; None while off): the measured head,
+        # antennas and body yaw from the same 10 Hz poll.
+        self._ego_motion = ego_noise.shared_motion()
         # Set (under ``_lock``) when the ROBOT asked Pokamind to end the session --
         # walk-away, presence-absence, or a stalled turn. The completion Pokamind
         # then sends back is indistinguishable from a learner finishing normally,
@@ -3173,6 +3193,9 @@ class LiveDriver:
                 moved = math.degrees(math.sqrt(sum((a - b) ** 2 for a, b in zip(rpy, prev[1]))))
                 if moved / (now - prev[0]) >= head_fast_dps():
                     self.head_fast_at = now
+        ego = getattr(self, "_ego_motion", None)
+        if ego is not None and isinstance(state, dict):
+            ego.note_pose(now, rpy, state.get("antennas_position"), state.get("body_yaw"))
         motion = _motion(state)
         seen = motion.get("face_seen_s") if isinstance(motion, dict) else None
         if isinstance(seen, (int, float)) and not isinstance(seen, bool) and seen >= 0:

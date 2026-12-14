@@ -1269,6 +1269,42 @@ the learner at 88-90 while a phone beside them read 102-126), 3 s, 1 (required),
 
 Shipped in `.env.example` as `#EMORI_BARGE_IN=on` (commented out: the code default applies; the tuning values commented out with their defaults).
 
+### `EMORI_BARGE_EGO`, `EMORI_BARGE_QUIET`, `EMORI_BARGE_FACE_MOTION_RECENT_S`, `EMORI_BARGE_EGO_MODEL`, `EMORI_BARGE_DUCK_CREDIT`, `EMORI_BARGE_STOP_CREDIT_S`, `EMORI_BARGE_QUIET_READS`, `EMORI_BARGE_QUIET_S`, `EMORI_BARGE_QUIET_MAX_S`, `EMORI_BARGE_SLEW_GAP_S`, `EMORI_BARGE_QUIET_Q`, `EMORI_BARGE_ROOM_CAP`
+
+```text
+Barge-in's ego-noise layer (hostapp/ego_noise.py): the robot's own motors (antenna beats, head,
+body yaw, recorded moves) must not read as a person, and a person talking over a moving robot
+must still be heard. Nothing is blanked and no threshold changes: each read barge-in's gate
+calls near speech counts as 1 - q of a read, q = how likely motor noise alone made a read that
+strong in that motion state (per-robot table, see below), combined with the room's own rate.
+A duck needs the run's credit >= DUCK_CREDIT (two still reads give 2.0, today's duck). A stop
+needs today's span, gaps and speech (in credit) AND either QUIET_READS near reads taken in a
+quiet motor context (all of the run's, if fewer) or STOP_CREDIT_S of speech in credit. A near
+read the motion could explain, with the face in view, asks the player for QUIET_S of quiet
+mode (antennas parked; extended while the voice goes on, at most QUIET_MAX_S); a context
+where five quiet modes in a row ended with no duck then needs 2 near reads of 3 (60 s
+memory). A motor context is quiet when its table's lowest-energy value is <= QUIET_Q. While
+the face follower turns the head a run may hold gaps up to SLEW_GAP_S. A context whose reads
+pass 30% near over 10 s of robot speech counts each at most 0.5 for the session.
+Room term: an EWMA (120 s) of isolated near reads among quiet-context listening reads, capped
+at ROOM_CAP ("[BARGE] room desensitised" when it gets there); runs of speech and the second
+before a stop never feed it.
+EGO: off (default: nothing created, fed or read; exactly today's rule), observe (both rules see
+every read, today's acts, the ego layer logs "[BARGE] would quiet ..." and "ego would duck/stop
+..."), on (the ego layer acts and logs what today's rule would have done). on needs QUIET=1,
+else it only observes. Quiet mode is asked only while the page can stop a reply (barge_v1).
+EGO_MODEL: the robot's table (default /home/pollen/.cache/emori/ego_noise.json, measured
+robot-only); without one, a built-in fleet fallback (a cautious placeholder until R1 tables
+exist; a still robot is 0 there). FACE_MOTION_RECENT_S: a face lost while the camera moved
+in the last N s keeps for EMORI_BARGE_FACE_MOTION_S (applies with EGO off too); with EGO the
+camera's motion also counts head moves over 10 deg/s, recorded moves and quiet-mode re-aims.
+Episode lines gain /context/q/credit/quiet per read and shadow=; /api/status gains
+barge_in.ego. Numbers only. Takes a restart. Defaults: off, off, 2 s, the path above, 1.4,
+1.0 s, 3, 0.6 s, 2 s, 0.7 s, 0.02, 0.15.
+```
+
+Shipped in `.env.example` commented out with their defaults.
+
 ### `EMORI_MIC_SESSION_VOL`, `EMORI_MIC_IDLE_VOL`
 
 ```text
