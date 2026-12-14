@@ -111,10 +111,27 @@ def ego_mode() -> str:
     return EGO_OFF
 
 
+QUIET_ANTENNAS = "antennas"
+QUIET_HOLD = "hold"
+
+
+def quiet_style() -> Optional[str]:
+    """``EMORI_BARGE_QUIET``: how the body goes quiet to judge a voice. ``antennas`` (1, on,
+    true, yes): antennas and body yaw held, head beats and gaze go on. ``hold``: the hub's
+    head beats are held too (gaze, the node's face follower, still goes on). None: off."""
+
+    raw = _env_raw("EMORI_BARGE_QUIET")
+    if raw in ("1", "on", "true", "yes", QUIET_ANTENNAS):
+        return QUIET_ANTENNAS
+    if raw == QUIET_HOLD:
+        return QUIET_HOLD
+    return None
+
+
 def quiet_enabled() -> bool:
     """``EMORI_BARGE_QUIET``: the body may go quiet (antennas parked) to judge a voice."""
 
-    return _env_raw("EMORI_BARGE_QUIET") in ("1", "on", "true", "yes")
+    return quiet_style() is not None
 
 
 def effective_ego_mode() -> str:
@@ -278,6 +295,10 @@ class MotionContext:
         # Recorded moves: [name, start, end]
         self._moves: deque = deque(maxlen=_MOVES_KEPT)
         self._reaim_at: Optional[float] = None
+        # The node's face: when it last saw one, and where the head pointed then (deg), the
+        # direction quiet mode turns the head back to after cutting a recorded move.
+        self._face_seen_at: Optional[float] = None
+        self._face_dir: Optional[tuple] = None      # (t, (roll, pitch, yaw) deg)
         self._voice_level: Optional[Callable[[], float]] = None
         self._quiet_handler: Optional[Callable[[float], Any]] = None
 
@@ -337,6 +358,53 @@ class MotionContext:
         with self._lock:
             self._poll.append((at, ant, rpy, body))
 
+    def note_face(self, seen_at: float, rpy_rad: Optional[Sequence[float]] = None) -> None:
+        """The node's face age from the same poll: it last saw a face at ``seen_at``. With
+        ``rpy_rad`` (the head pose of a poll that saw the face just now), that is where the
+        face is: the follower keeps a seen face near the camera's centre."""
+
+        rpy = None
+        if rpy_rad is not None and len(rpy_rad) == 3 and all(
+                isinstance(v, (int, float)) and math.isfinite(v) for v in rpy_rad):
+            rpy = tuple(math.degrees(float(a)) for a in rpy_rad)
+        with self._lock:
+            if self._face_seen_at is None or seen_at > self._face_seen_at:
+                self._face_seen_at = float(seen_at)
+            if rpy is not None:
+                self._face_dir = (float(seen_at), rpy)
+
+    def face_seen_age(self, t: Optional[float] = None) -> Optional[float]:
+        """Seconds since the node last saw a face; None if it never said."""
+
+        t = self.clock() if t is None else t
+        with self._lock:
+            seen = self._face_seen_at
+        return None if seen is None else max(0.0, t - seen)
+
+    def face_direction(self, t: Optional[float] = None,
+                       max_age: float = 30.0) -> Optional[tuple[float, float, float]]:
+        """Where the head pointed (roll, pitch, yaw deg) the last time the node saw a face,
+        if that was at most ``max_age`` ago."""
+
+        t = self.clock() if t is None else t
+        with self._lock:
+            face = self._face_dir
+        if face is None or t - face[0] > max_age:
+            return None
+        return face[1]
+
+    def head_now(self, t: Optional[float] = None,
+                 max_age: float = 0.5) -> Optional[tuple[float, float, float]]:
+        """The latest measured head pose (roll, pitch, yaw deg), if polled at most
+        ``max_age`` ago."""
+
+        t = self.clock() if t is None else t
+        with self._lock:
+            for at, _ant, rpy, _body in reversed(self._poll):
+                if rpy is not None:
+                    return rpy if t - at <= max_age else None
+        return None
+
     def note_reaim(self, at: float) -> None:
         """Quiet mode turned the head back toward the face (keeps the face for barge-in)."""
 
@@ -347,8 +415,9 @@ class MotionContext:
         self._voice_level = fn
 
     def set_quiet_handler(self, fn: Optional[Callable[[float], Any]]) -> None:
-        """The player's quiet mode: ``fn(seconds)`` parks the antennas for that long and says
-        whether it did. None: no quiet mode on this hub."""
+        """The player's quiet mode (driver.py ``RobotPlayer.quiet_motion``, registered by the
+        player itself when ``EMORI_BARGE_QUIET`` is on): ``fn(seconds)`` parks the antennas
+        for that long and says whether it did. None: no quiet mode on this hub."""
 
         self._quiet_handler = fn
 

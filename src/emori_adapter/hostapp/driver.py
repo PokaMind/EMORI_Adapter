@@ -59,7 +59,7 @@ from emori_adapter.hostapp import ego_noise
 from emori_adapter.hostapp import metrics_store
 from emori_adapter.hostapp.skill_api import motion_owner
 from emori_adapter.hostapp.metrics_store import MetricsStore, get_store
-from emori_adapter.models import DerivedSignals
+from emori_adapter.models import DerivedSignals, HeadPose, MotionIntent
 from emori_adapter.robot.client import motion_sync_enabled
 from emori_adapter.sources.websocket import cycle_from_envelope
 from emori_adapter.translation import TranslationConfig, Translator
@@ -463,6 +463,20 @@ class RobotPlayer:
     # Every wait is sliced this fine so a preempting sentence (generation guard) or a
     # shutdown is honoured within one slice, not at the end of a 1.2 s goto.
     _SLICE_S = 0.05
+    # Quiet mode (barge-in's ego layer, EMORI_BARGE_QUIET): the longest one request holds
+    # it, the antennas' way back once it lapses, and the head's turn back to the face
+    # after a cut recorded move (only when more than _REAIM_DEG off, at most _REAIM_RAD_S
+    # at the peak of its ease).
+    _QUIET_CAP_S = 10.0
+    _QUIET_RESTORE_S = 0.5
+    _REAIM_DEG = 15.0
+    _REAIM_RAD_S = 0.5
+    # The node saw the face this recently: its follower holds it, no re-aim.
+    _REAIM_FACE_HELD_S = 0.5
+    # Class defaults, so a player built without __init__ (tests) is never quiet.
+    _quiet_until = 0.0
+    _quiet_owed: Optional[list] = None
+    _quiet_style: Optional[str] = None
 
     def __init__(self, client, *, gravity_comp: bool = False, voice=None) -> None:
         self._client = client
@@ -477,6 +491,16 @@ class RobotPlayer:
         self._ego = ego_noise.shared_motion()
         if self._ego is not None and voice is not None:
             self._ego.set_voice_level(lambda: float(getattr(voice, "level", 0.0) or 0.0))
+        # Quiet mode (EMORI_BARGE_QUIET, with the ego layer on): until ``_quiet_until`` every
+        # move keeps its head part with the antennas and body yaw held (``hold``: the head
+        # beats too), checked before each intent and in a recorded move's wait -- never by
+        # ending the batch. ``_quiet_owed``: (head, antennas, body yaw) a held move left
+        # unplayed, sent once quiet mode lapses if nothing newer has moved those joints.
+        self._quiet_until = 0.0
+        self._quiet_owed = None
+        self._quiet_style = ego_noise.quiet_style() if self._ego is not None else None
+        if self._quiet_style is not None:
+            self._ego.set_quiet_handler(self.quiet_motion)
         self._sync = motion_sync_enabled()
         self._voice_end_s = self._VOICE_END_S if self._sync else self._OLD_VOICE_END_S
         self._q: queue.Queue = queue.Queue(maxsize=12)
@@ -566,6 +590,142 @@ class RobotPlayer:
 
         if self._cover_until == held_until:
             self._cover_until = 0.0
+
+    # --- quiet mode (barge-in's ego layer) ----------------------------------------------
+    def quiet_motion(self, seconds: float) -> bool:
+        """Go quiet for ``seconds`` from now (extends, never shortens): barge-in heard a voice
+        the motors could explain and wants the next reads judged with the antennas still.
+
+        Nothing is sent now: the beat already playing finishes, the plan keeps its timing,
+        and each move from here on is played quiet (see ``_quieted``). A recorded move is cut.
+        False when the player has stopped."""
+
+        if self._stop.is_set():
+            return False
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return False
+        if not seconds > 0:
+            return False
+        until = time.monotonic() + min(seconds, self._QUIET_CAP_S)
+        with self._motion_state_lock:
+            if until > self._quiet_until:
+                self._quiet_until = until
+        motion_trace.emit("quiet", s=round(min(seconds, self._QUIET_CAP_S), 2),
+                          style=self._quiet_style or "")
+        return True
+
+    def motion_context(self):
+        """The motion context this player feeds (ego_noise.MotionContext), None while the
+        ego layer is off."""
+
+        return self._ego
+
+    @property
+    def quiet(self) -> bool:
+        return bool(self._quiet_until) and time.monotonic() < self._quiet_until
+
+    def _quieted(self, it):
+        """``it`` as played in quiet mode, or None to skip it (its time still passes)."""
+
+        kind = getattr(it, "kind", "")
+        if kind not in ("goto", "set_target", "antennas", "look_at"):
+            return it
+        owed = self._quiet_owed if self._quiet_owed is not None else [None, None, None]
+        hold = self._quiet_style == ego_noise.QUIET_HOLD and kind != "look_at"
+        update: dict = {}
+        if it.head is not None:
+            if hold or kind == "antennas":
+                owed[0] = it.head
+            else:
+                owed[0] = None
+        if it.antennas is not None:
+            owed[1] = it.antennas
+            update["antennas"] = None
+        if it.body_yaw is not None:
+            owed[2] = it.body_yaw
+            update["body_yaw"] = None
+        self._quiet_owed = owed if any(v is not None for v in owed) else None
+        if hold or kind == "antennas" or it.head is None:
+            return None
+        if it.interpolation == "cartoon":
+            update["interpolation"] = "ease_in_out"
+        return it.model_copy(update=update) if update else it
+
+    def _clear_owed(self, it) -> None:
+        """A move played in full: the joints it commands owe nothing any more."""
+
+        owed = self._quiet_owed
+        if owed is None or getattr(it, "kind", "") not in (
+                "goto", "set_target", "antennas", "look_at"):
+            return
+        if it.head is not None and it.kind != "antennas":
+            owed[0] = None
+        if it.antennas is not None and it.kind != "look_at":
+            owed[1] = None
+        if it.body_yaw is not None and it.kind != "look_at":
+            owed[2] = None
+        if all(v is None for v in owed):
+            self._quiet_owed = None
+
+    def _pay_quiet_owed(self, plan: int = 0, index: int = 0, *, inside: bool = True) -> None:
+        """Quiet mode lapsed with a held move unplayed (the settle, mostly): send its held
+        joints once, gently. ``inside``: within a batch (the worker restores compliance
+        and the busy flag at its end)."""
+
+        owed = self._quiet_owed
+        if owed is None or self.quiet or self._stop.is_set():
+            return
+        self._quiet_owed = None
+        head, antennas, body = owed
+        intent = MotionIntent(kind="goto", head=head, antennas=antennas, body_yaw=body,
+                              duration=self._QUIET_RESTORE_S, interpolation="ease_in_out",
+                              reason="quiet restore")
+        if not inside:
+            with self._motion_state_lock:
+                self._motion_active.set()
+        try:
+            self._apply_traced(intent, plan, index)
+        except Exception:  # noqa: BLE001 - a lost restore leaves the antennas parked, no more
+            pass
+        if not inside:
+            if head is not None and self._gravity_comp:
+                self._stop.wait(self._QUIET_RESTORE_S)
+            self._assert_compliant()
+            self._clear_busy_if_idle()
+
+    def _quiet_reaim(self, plan: int, index: int) -> None:
+        """After quiet mode cut a recorded move: if the head is left more than _REAIM_DEG
+        off where it last saw the face, and the node does not see it now, turn the head
+        (only) back there, slowly."""
+
+        ego = self._ego
+        if ego is None:
+            return
+        now = time.monotonic()
+        face = ego.face_direction(now)
+        head = ego.head_now(now)
+        if face is None or head is None:
+            return
+        seen_age = ego.face_seen_age(now)
+        if seen_age is not None and seen_age <= self._REAIM_FACE_HELD_S:
+            return
+        off = math.hypot(face[1] - head[1], face[2] - head[2])
+        if off <= self._REAIM_DEG:
+            return
+        # ease_in_out peaks at pi/2 x its mean speed.
+        duration = max(0.3, math.radians(off) * (math.pi / 2.0) / self._REAIM_RAD_S)
+        intent = MotionIntent(kind="goto", head=HeadPose(roll=face[0], pitch=face[1], yaw=face[2]),
+                              duration=duration, interpolation="ease_in_out", supersede=True,
+                              reason="quiet reaim")
+        try:
+            # The measured pose already carries any face-height lift: sent as it is.
+            self._apply_traced(intent, plan, index, raw=True)
+        except Exception:  # noqa: BLE001
+            return
+        ego.note_reaim(time.monotonic())
+        motion_trace.emit("quiet_reaim", plan=plan, deg=round(off, 1), d=round(duration, 2))
 
     def _clear_busy_if_idle(self) -> None:
         """Clear only if a producer did not race in with another batch."""
@@ -691,6 +851,8 @@ class RobotPlayer:
             try:
                 queued = self._q.get(timeout=0.1)
             except queue.Empty:
+                if self._quiet_owed is not None:
+                    self._pay_quiet_owed(inside=False)
                 continue
             if queued is self._STOP:
                 break
@@ -783,10 +945,22 @@ class RobotPlayer:
             return self._revoked(guard)
         return self._sleep(hold, guard, ended, voice)
 
-    def _apply_traced(self, it, plan: int, index: int) -> None:
-        """``client.apply`` with its start and duration in the motion trace."""
+    def _apply_traced(self, it, plan: int, index: int, *, raw: bool = False) -> None:
+        """``client.apply`` with its start and duration in the motion trace.
 
-        it = self._lifted(it)
+        In quiet mode the move is played quiet, or skipped (``_quieted``). ``raw``: sent as
+        given (no quiet mode, no face-height lift)."""
+
+        if not raw:
+            if self._quiet_until and self.quiet:
+                quiet_it = self._quieted(it)
+                if quiet_it is None:
+                    motion_trace.emit("quiet_skip", plan=plan, i=index, kind=it.kind)
+                    return
+                it = quiet_it
+            elif self._quiet_owed is not None:
+                self._clear_owed(it)
+            it = self._lifted(it)
         started = time.monotonic()
         motion_trace.set_tag(plan, index)
         try:
@@ -802,6 +976,18 @@ class RobotPlayer:
                 ego.note_command(it, started, time.monotonic() - started)
             except Exception:  # noqa: BLE001 - bookkeeping, never a dropped move
                 pass
+
+    def _stop_recorded(self, uuid) -> None:
+        """Stop a daemon-side recorded move (and tell the ego layer it ended)."""
+
+        if getattr(self, "_ego", None) is not None:
+            self._ego.note_recorded_end(time.monotonic())
+        try:
+            stop = getattr(self._client, "stop_recorded_move", None)
+            if callable(stop):
+                stop(uuid)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _play_batch(self, intents: list, guard, plan: int = 0, mark=None, yields=None) -> bool:
         """Execute one batch; returns True when the robot was commanded to move."""
@@ -941,29 +1127,36 @@ class RobotPlayer:
                 # sentence revokes this one or the voice falls silent -- that is what
                 # keeps "motion never outlives the voice" true for playback.
                 uuid = None
-                play_started = time.monotonic()
-                motion_trace.set_tag(plan, i)
-                try:
-                    play = getattr(self._client, "play_recorded_move", None)
-                    if callable(play):
-                        uuid = play(it.move or "", supersede=speech_batch and i == 0)
-                except Exception:  # noqa: BLE001
-                    uuid = None
-                finally:
-                    motion_trace.set_tag(0, 0)
-                motion_trace.emit("apply", at=play_started, plan=plan, i=i, kind=it.kind,
-                                  reason=it.reason, d=it.duration, move=it.move,
-                                  accepted=uuid is not None,
-                                  ms=round((time.monotonic() - play_started) * 1000.0))
-                moved = True
-                recorded_refused = recorded_refused or uuid is None
+                # Quiet mode (barge-in's ego layer): a recorded move is not started while
+                # quiet, and is cut when quiet mode starts under it; its time still passes.
+                held = bool(self._quiet_until) and self.quiet
+                if held:
+                    motion_trace.emit("quiet_skip", plan=plan, i=i, kind=it.kind)
+                else:
+                    play_started = time.monotonic()
+                    motion_trace.set_tag(plan, i)
+                    try:
+                        play = getattr(self._client, "play_recorded_move", None)
+                        if callable(play):
+                            uuid = play(it.move or "", supersede=speech_batch and i == 0)
+                    except Exception:  # noqa: BLE001
+                        uuid = None
+                    finally:
+                        motion_trace.set_tag(0, 0)
+                    motion_trace.emit("apply", at=play_started, plan=plan, i=i, kind=it.kind,
+                                      reason=it.reason, d=it.duration, move=it.move,
+                                      accepted=uuid is not None,
+                                      ms=round((time.monotonic() - play_started) * 1000.0))
+                    moved = True
+                    recorded_refused = recorded_refused or uuid is None
                 if uuid is not None and getattr(self, "_ego", None) is not None:
                     self._ego.note_recorded(it.move or "", time.monotonic(),
                                             max(0.5, float(it.duration or 0.5)))
-                if uuid is not None:
+                if uuid is not None or held:
                     total = max(0.5, float(it.duration or 0.5))
                     waited = 0.0
                     cut_by = ""
+                    live = uuid is not None
                     while waited < total:
                         step = min(self._SLICE_S if self._sync else 0.1, total - waited)
                         if self._stop.wait(step):
@@ -985,17 +1178,20 @@ class RobotPlayer:
                                     and voice.silent_for_s() >= self._voice_end_s):
                                 cut_by = "voice_end"
                                 break
+                        if live and self._quiet_until and self.quiet:
+                            # Quiet mode: stop the move where it stands, turn the head back
+                            # to the face if the move left it looking away, and let the
+                            # rest of the move's time pass with the head held.
+                            live = False
+                            motion_trace.emit("recorded_cut", plan=plan, by="quiet",
+                                              waited=round(waited, 2))
+                            self._stop_recorded(uuid)
+                            self._quiet_reaim(plan, i)
                     if cut_by:
                         motion_trace.emit("recorded_cut", plan=plan, by=cut_by,
                                           waited=round(waited, 2))
-                        if getattr(self, "_ego", None) is not None:
-                            self._ego.note_recorded_end(time.monotonic())
-                        try:
-                            stop = getattr(self._client, "stop_recorded_move", None)
-                            if callable(stop):
-                                stop(uuid)
-                        except Exception:  # noqa: BLE001
-                            pass
+                        if live:
+                            self._stop_recorded(uuid)
                         if cut_by != "voice_end":
                             recorded_preempted = True
                             break
@@ -1067,6 +1263,8 @@ class RobotPlayer:
                         break
                     linger_until = time.monotonic() + self._LINGER_S
                     continue
+                if self._quiet_owed is not None:
+                    self._pay_quiet_owed(plan, n - 1)
                 self._stop.wait(self._SLICE_S)
         if tap is not None or motion_trace.enabled():
             outcome, skip_reason = batch_outcome(n, issued, no_voice=no_voice, voice_cut=voice_cut,
@@ -3200,6 +3398,10 @@ class LiveDriver:
         seen = motion.get("face_seen_s") if isinstance(motion, dict) else None
         if isinstance(seen, (int, float)) and not isinstance(seen, bool) and seen >= 0:
             self.node_face_seen_at = now - float(seen)
+            if ego is not None:
+                # Where the face is, for quiet mode's re-aim: the head pose of a poll that
+                # saw the face just now (the follower centres it).
+                ego.note_face(now - float(seen), rpy if float(seen) <= 0.3 else None)
 
     def head_motion_age(self) -> Optional[float]:
         """Seconds since the head last moved faster than head_fast_dps(); None if unknown."""
