@@ -24,11 +24,15 @@ backchannels such as "mm-hmm" per run, a voice in front of the robot):
 
 Only SPEECH may stop it (speech_gate.py, EMORI_BARGE_VAD, 2026-12-14): the chip's speech
 flag also rises for chairs dragged or squeaking, steps, doors and paper, so a chip read
-counts only when a speech detector (Silero VAD) on the microphone heard speech just before
-it. Robot 4, voice at 100 %, 18 room sounds played in front of it: the chip alone ducked
-for 16 and stopped for 11; with the speech gate no non-speech sound ducked or stopped it,
-head still or moving (two clips of recorded chatter, speech played from the interrupter's
-spot, still did).
+counts only when a speech detector (Silero VAD) on the microphone heard speech at the same
+moment (the detector's frames that line up with the read, allowing for its ~0.2 s lag).
+Robot 4, voice at 100 %, 18 room sounds played in front of it: the chip alone ducked for 16
+and stopped for 11; with the speech gate none of the 16 non-speech sounds ducked or stopped
+it, head still or moving (two clips of recorded chatter, speech played from the
+interrupter's spot, still did). The detector hears the whole room, so speech from someone
+off to the side would vouch for a chair scraped in front at the same moment: a read with
+the chip's speech flag pointing well away from the face, while the detector hears speech,
+is "talk elsewhere", and while someone else is talking nothing ahead counts.
 
 Only a person talking TO the robot may stop it. The array sits in the head and turns
 with it, and the head follows the learner's face (driver.py: the session looks up to face
@@ -75,7 +79,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional
 
 from emori_adapter.hostapp.mic_gate import FRONT_RAD, ChipDirection
@@ -133,6 +137,8 @@ DUCK = "duck"
 RELEASE = "release"
 STOP = "stop"
 _RANK = {RELEASE: 1, DUCK: 2, STOP: 3}   # several in one tick (the speech gate): the strongest
+_WAIT = object()                         # the speech gate has not heard a held read's moment yet
+_BURST_S = 0.3                           # talk elsewhere: an unbroken run counts once per this
 
 
 _BARGE_OFF_VALUES = frozenset({OFF, "0", "false", "no"})
@@ -274,24 +280,51 @@ class BargeConfig:
     # chip heard a voice in front through the robot's loud syllables only now and then, and
     # fully in its pauses -- so at 1.0 an interruption is heard at the robot's next pause.)
     voice_volume: float = 1.0
-    # Speech gate (EMORI_BARGE_VAD): "silero" (default) counts a chip read only when the speech
-    # detector on the microphone (speech_gate.py) heard speech within vad_window_s before it:
-    # at least vad_min_frames 32 ms frames at probability vad_threshold or more. Chairs, steps,
-    # doors, paper and the robot's own motors are then never "a person speaking". No model or
-    # no capture -> barge-in does not act (fail safe). "off": the chip alone decides, as before
+    # Speech gate (EMORI_BARGE_VAD): "silero" (default) counts a chip read with sound ahead
+    # only when the speech detector on the microphone (speech_gate.py) heard speech at the same
+    # moment: at least vad_min_frames 32 ms frames at probability vad_threshold or more whose
+    # audio arrived from vad_before_s before the read to vad_after_s after it. The detector's
+    # first speech frame comes ~0.2 s after the chip's first read of a voice (robot 4,
+    # 2026-12-14: the two agree best 4-5 reads apart), so the window sits after the read; it
+    # ends 0.2 s past that lag, and a chair or step more than ~0.2 s away from a word gets no
+    # credit from it. Measured on robot 4, voice 1.0: the detector called the robot's own
+    # voice speech in 0 % of frames and none of 16 room sounds speech. No model or no capture
+    # -> barge-in does not act (fail safe). "off": the chip alone decides, as before
     # 2026-12-14 (chairs and steps in front of the robot then dip and stop it).
     vad: str = "silero"
     vad_model: str = "/opt/emori/models/silero_vad.onnx"
     vad_threshold: float = 0.5
-    vad_window_s: float = 0.3
+    vad_window_s: float = 0.3           # speech_gate.MicSpeech.speech(): status and benches only
     vad_min_frames: int = 2
-    # A read with sound ahead waits up to this long for the speech verdict (which runs about
-    # 0.25 s behind the chip) and counts if speech was heard in that time (watcher _drain).
-    vad_hold_s: float = 0.6
+    vad_before_s: float = 0.05
+    vad_after_s: float = 0.4
+    # A read waits at most this long for the detector to have heard its window (the capture
+    # runs ~20-40 ms behind); a detector further behind than that counts as not running.
+    vad_hold_s: float = 0.7
+    # Talk elsewhere: reads with the chip's speech flag and the overall direction more than
+    # vad_elsewhere_deg from front (head not moving fast), with speech in the detector's frames
+    # that line up with them, are someone else talking. vad_elsewhere_bursts separate bursts of
+    # them (a burst: such reads in a row) from vad_elsewhere_s before a read ahead to
+    # vad_elsewhere_ahead_s after it refuse that read: the other person's speech must not vouch
+    # for a chair or steps in front, whether they began before the noise or with it. Robot 1's
+    # direction bench (2026-12-13, the owner talking from 16 places): talking from 45 deg, 90
+    # deg or far off, 2 bursts within 2.25 s came 0.1-1.4 s after they began (3 s once); facing
+    # the robot from the front, never (at most one burst: a stray read or two in a row). Robot
+    # 4, a voice in front, head still or calm: 0 of 880 flagged reads more than 20 deg off. The
+    # price: a learner talking to the robot while someone beside it talks -- or a door, a chair
+    # or steps beside it win the chip's direction twice -- is not stopped for that moment.
+    # 0 deg turns it off.
+    vad_elsewhere_deg: float = 25.0
+    vad_elsewhere_s: float = 2.0
+    vad_elsewhere_ahead_s: float = 0.25
+    vad_elsewhere_bursts: int = 2
     tick_s: float = 0.055               # read pace, as measured (about 18 reads/s)
     speaking_hold_s: float = 0.5        # a pause between sentences is still the same reply
     stop_grace_s: float = 3.0           # page did not stop the voice by then -> un-duck
     selfcheck_speech_s: float = 10.0    # robot speech read before the self-check judges
+    # ...with the speech gate on: noise the gate refuses (people sitting down during the intro)
+    # still counts, so the self-check waits longer and a burst of it cannot decide alone.
+    selfcheck_gated_s: float = 20.0
     selfcheck_max_rate: float = 0.30    # near-speech share of robot speech that disables
 
     @classmethod
@@ -326,8 +359,35 @@ class BargeConfig:
             vad_threshold=_env_float("EMORI_BARGE_VAD_THRESHOLD", d.vad_threshold, 0.05, 0.99),
             vad_window_s=_env_float("EMORI_BARGE_VAD_WINDOW_S", d.vad_window_s, 0.05, 2.0),
             vad_min_frames=int(_env_float("EMORI_BARGE_VAD_FRAMES", d.vad_min_frames, 1, 30)),
-            vad_hold_s=_env_float("EMORI_BARGE_VAD_HOLD_S", d.vad_hold_s, 0.0, 2.0),
-        )
+            vad_before_s=_env_float("EMORI_BARGE_VAD_BEFORE_S", d.vad_before_s, 0.0, 1.0),
+            vad_after_s=_env_float("EMORI_BARGE_VAD_AFTER_S", d.vad_after_s, 0.05, 1.5),
+            vad_hold_s=_env_float("EMORI_BARGE_VAD_HOLD_S", d.vad_hold_s, 0.1, 3.0),
+            vad_elsewhere_deg=_env_float("EMORI_BARGE_VAD_ELSEWHERE_DEG", d.vad_elsewhere_deg,
+                                         0.0, 90.0),
+            vad_elsewhere_s=_env_float("EMORI_BARGE_VAD_ELSEWHERE_S", d.vad_elsewhere_s, 0.0, 10.0),
+            vad_elsewhere_ahead_s=_env_float("EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S",
+                                             d.vad_elsewhere_ahead_s, 0.0, 1.0),
+            vad_elsewhere_bursts=int(_env_float("EMORI_BARGE_VAD_ELSEWHERE_BURSTS",
+                                                d.vad_elsewhere_bursts, 1, 20)),
+            selfcheck_gated_s=_env_float("EMORI_BARGE_SELFCHECK_GATED_S", d.selfcheck_gated_s,
+                                         5.0, 120.0),
+        )._checked()
+
+    def _checked(self) -> "BargeConfig":
+        """Gate settings that cannot work together fall back to ones that do (logged)."""
+
+        out = self
+        if out.vad_hold_s < out.vad_after_s + 0.15:
+            log.warning("EMORI_BARGE_VAD_HOLD_S=%.2f leaves no time for a verdict after "
+                        "EMORI_BARGE_VAD_AFTER_S=%.2f; using %.2f", out.vad_hold_s,
+                        out.vad_after_s, out.vad_after_s + 0.3)
+            out = replace(out, vad_hold_s=round(out.vad_after_s + 0.3, 3))
+        frames = int((out.vad_before_s + out.vad_after_s) / 0.032)
+        if out.vad_min_frames > max(1, frames):
+            log.warning("EMORI_BARGE_VAD_FRAMES=%d is more than the %d frames a read's window "
+                        "holds; using %d", out.vad_min_frames, frames, max(1, frames))
+            out = replace(out, vad_min_frames=max(1, frames))
+        return out
 
 
 @dataclass(frozen=True)
@@ -424,6 +484,8 @@ class BargeDetector:
     def new_session(self) -> None:
         self.disabled = False
         self.state = self.LISTEN
+        # Set by the watcher when the speech gate is on (the self-check then judges later).
+        self.gated = getattr(self, "gated", False)
         self._run = 0
         self._run_start = 0.0
         self._run_near = 0          # near reads since the run began (its amount of speech)
@@ -498,7 +560,12 @@ class BargeDetector:
     # -- the state machine ---------------------------------------------------------------
     def feed(self, now: float, reading: Optional[ChipReading], robot_speaking: bool,
              face_age: Optional[float] = None,
-             motion_age: Optional[float] = None) -> Optional[str]:
+             motion_age: Optional[float] = None, *,
+             check: Optional[ChipReading] = None) -> Optional[str]:
+        """``check``: the read the self-check judges when it differs from ``reading`` -- the
+        chip's own read when the speech gate took the speech out of it, so a robot whose echo
+        leaks into the chip still switches barge-in off."""
+
         dt = 0.0 if self._last_t is None else max(0.0, min(0.5, now - self._last_t))
         self._last_t = now
         if not robot_speaking:
@@ -513,7 +580,7 @@ class BargeDetector:
             # Every look at the chip while the robot speaks, whatever the state: an echo
             # that leaks through holds the voice ducked, so counting only while listening
             # would never see it.
-            self._selfcheck(dt, near)
+            self._selfcheck(dt, near if check is None else self.near_speech(check, self.moving))
         if self.disabled:
             if self.state == self.DUCKED:
                 self.state = self.LISTEN
@@ -570,7 +637,8 @@ class BargeDetector:
             self._near_s += dt
         if self._speech_s > 0:
             self.near_rate = self._near_s / self._speech_s
-        if (not self.disabled and self._speech_s >= self.config.selfcheck_speech_s
+        span = self.config.selfcheck_gated_s if self.gated else self.config.selfcheck_speech_s
+        if (not self.disabled and self._speech_s >= span
                 and self.near_rate > self.config.selfcheck_max_rate):
             self.disabled = True
             log.warning("[BARGE] off for this session: near speech in %.0f%% of %.0f s of "
@@ -756,6 +824,10 @@ class BargeCounters:
     # speech detector heard no speech (a chair, steps, a door), or was not running.
     not_speech: int = 0
     no_speech_gate: int = 0
+    # ...refused because someone else (off to the side) was talking at the time; and the
+    # reads that heard someone else talking (the chip's flag off to the side, with speech).
+    elsewhere: int = 0
+    elsewhere_reads: int = 0
     sessions: int = 0
     cut_by_page: int = 0
     skipped_by_page: int = 0
@@ -791,11 +863,15 @@ class BargeWatcher:
                             source=os.environ.get("EMORI_BARGE_VAD_SOURCE", "") or "",
                             clock=clock)
         self.vad = vad if self.config.vad == VAD_SILERO else None
-        self._gate_run = False          # this run of sound ahead was refused by the gate
+        self._gate_run = False          # this run of sound ahead was refused (and logged)
+        self._refused_reads = 0         # reads ahead refused in a row (logged at duck_reads)
         # Reads waiting for the speech detector's verdict (t, reading, speaking, face_age,
-        # motion_age), and when it last said "speech" (watcher clock).
+        # motion_age), and when someone else was last heard talking (watcher clock).
         self._held: deque = deque()
-        self._speech_seen: deque = deque()
+        # Reads with the chip's flag well off front (t, burst start), as they are taken.
+        self._off: deque = deque()
+        self._seq = 0
+        self._last_off_seq = -9
         self.chip = chip if chip is not None else ChipSpeech()
         self.session_live = session_live
         self.robot_speaking = robot_speaking
@@ -807,6 +883,7 @@ class BargeWatcher:
             os.environ.get("EMORI_BARGE_DUCK_NODE", DEFAULT_DUCK_NODE))
         self.clock = clock
         self.detector = BargeDetector(self.config)
+        self.detector.gated = self.vad is not None
         self.counters = BargeCounters()
         self._live = False
         # The page's latest ``caps`` said it stops a reply on ``barge`` (barge_v1).
@@ -837,8 +914,12 @@ class BargeWatcher:
                  f"within +-{c.beam_deg:.0f} deg, voice within +-{c.doa_deg:.0f} deg)"
                  if c.gate == GATE_FRONT
                  else f"wide (flag or > {c.energy_threshold:.0f}, sector +-{c.sector_deg:.0f} deg)")
-        gate = (f"silero >= {c.vad_threshold:.2f} in {c.vad_min_frames} frames of the last "
-                f"{c.vad_window_s:.2f} s" if self.vad is not None else "OFF (the chip alone decides)")
+        elsewhere = (f", talk elsewhere (> {c.vad_elsewhere_deg:.0f} deg, {c.vad_elsewhere_bursts} "
+                     f"bursts from -{c.vad_elsewhere_s:.1f} to +{c.vad_elsewhere_ahead_s:.2f} s) "
+                     f"refuses" if c.vad_elsewhere_deg > 0 else ", talk elsewhere not checked")
+        gate = (f"silero >= {c.vad_threshold:.2f} in {c.vad_min_frames} frames from "
+                f"-{c.vad_before_s:.2f} to +{c.vad_after_s:.2f} s of each read{elsewhere}"
+                if self.vad is not None else "OFF (the chip alone decides)")
         log.warning("[BARGE] watcher started: mode %s, voice %.2f, duck after %d reads to %.2f, "
                     "stop after %.2f s of speech (gaps <= %.2f s), gate %s, face %.1f s%s "
                     "(%.1f s after a fast head move), moving head: flag + > %.0f for %.1f s, "
@@ -901,8 +982,11 @@ class BargeWatcher:
         else:
             # The speech gate: each read waits (in order) until the speech detector has had
             # its say on it -- see _drain.
-            if self._speech(now):
-                self._speech_seen.append(now)
+            self._seq += 1
+            moving = motion_age is not None and motion_age <= self.config.motion_hold_s
+            if self._elsewhere_read(reading, moving):
+                self._off.append((now, self._last_off_seq != self._seq - 1))
+                self._last_off_seq = self._seq
             self._held.append((now, reading, speaking, face_age, motion_age))
             fed = self._drain(now)
         # After a stop the voice stays ducked until the reply has ended; a page that did
@@ -922,10 +1006,11 @@ class BargeWatcher:
 
     def _feed(self, t: float, raw: Optional[ChipReading], seen: Optional[ChipReading],
               speaking: bool, face_age: Optional[float], motion_age: Optional[float],
-              speech: Optional[bool]) -> tuple:
+              speech: Any) -> tuple:
         was_disabled = self.detector.disabled
         blocks_before = self.detector.face_blocks
-        action = self.detector.feed(t, seen, speaking, face_age, motion_age)
+        action = self.detector.feed(t, seen, speaking, face_age, motion_age,
+                                    check=None if seen is raw else raw)
         self._note_read(t, raw, action, seen, speech)
         if self.detector.face_blocks != blocks_before:
             self.counters.face_blocked += 1
@@ -939,16 +1024,15 @@ class BargeWatcher:
     def _drain(self, now: float) -> list:
         """Feed the held reads that the speech detector has had its say on, oldest first.
 
-        The detector's verdict runs about 0.25 s behind the chip (robot 4, 2026-12-14: the
-        two agree best with the speech verdicts moved 4-5 reads earlier), and at full voice
-        a person is often heard by the chip for a few reads, then masked again by the
-        robot's next syllable, before the verdict arrives. So a read with sound ahead counts
-        as read when speech was heard at any time from it to ``vad_hold_s`` after it, and is
-        fed with its speech taken out if none was by then (a chair, steps, a door). The
-        detector sees every read in order, with its own time, so a confirmed interruption
-        counts from its first read: it ducks at the verdict and stops 0.9 s after the
-        speech began, as without the gate. Reads behind a held one wait their turn; nothing
-        waits longer than ``vad_hold_s``."""
+        A read with sound ahead counts as read when the detector heard speech in the frames
+        that line up with it (``_verdict``) and nobody else was talking just then
+        (``_talk_elsewhere``); otherwise it is fed with its speech taken out (a chair, steps,
+        a door, a word from someone at the side). A read with the chip's speech flag well
+        away from the face is checked too: with speech in it, it is someone else talking.
+        The detector sees every read in order, with its own time, so a confirmed interruption
+        counts from its first read: it ducks at the verdict and stops 0.9 s after the speech
+        began, as without the gate. Reads behind a held one wait their turn; nothing waits
+        longer than ``vad_hold_s``."""
 
         c = self.config
         out = []
@@ -956,37 +1040,103 @@ class BargeWatcher:
             t, raw, speaking, face_age, motion_age = self._held[0]
             moving = motion_age is not None and motion_age <= c.motion_hold_s
             ahead = raw is not None and self.detector.near_speech(raw, moving)
-            if not ahead:
+            other = not ahead and self._elsewhere_read(raw, moving)
+            if not ahead and not other:
                 self._held.popleft()
-                if raw is not None:
-                    self._gate_run = False
+                self._end_refused_run()     # a quiet read, a failed one, or no robot speech
                 out.append(self._feed(t, raw, raw, speaking, face_age, motion_age, None))
                 continue
-            heard = any(t - 1e-6 <= u <= t + c.vad_hold_s for u in self._speech_seen)
-            gate_down = self._speech(now) is None
-            if heard:
-                self._held.popleft()
-                self._gate_run = False
+            verdict = self._verdict(t, now)
+            if verdict is _WAIT:
+                break                       # the oldest read still waits for the verdict
+            if (ahead and verdict is True and c.vad_elsewhere_deg > 0
+                    and now < t + c.vad_elsewhere_ahead_s):
+                break                       # ...and for the reads just after it (talk elsewhere)
+            self._held.popleft()
+            if other:
+                if verdict is True:
+                    self.counters.elsewhere_reads += 1
+                self._end_refused_run()
+                out.append(self._feed(t, raw, raw, speaking, face_age, motion_age,
+                                      "x" if verdict is True else None))
+                continue
+            if verdict is True and not self._talk_elsewhere(t, now):
+                self._end_refused_run()
                 out.append(self._feed(t, raw, raw, speaking, face_age, motion_age, True))
                 continue
-            if gate_down or now - t >= c.vad_hold_s:
-                self._held.popleft()
-                self._refuse(raw, gate_down)
-                out.append(self._feed(t, raw, self._silent(raw), speaking, face_age, motion_age,
-                                      None if gate_down else False))
-                continue
-            break                       # the oldest read still waits for the verdict
-        while self._speech_seen and self._speech_seen[0] < now - 3.0:
-            self._speech_seen.popleft()
+            why = ("down" if verdict is None else "speech" if verdict is False else "elsewhere")
+            self._refuse(raw, why)
+            out.append(self._feed(t, raw, self._silent(raw), speaking, face_age, motion_age,
+                                  {"down": None, "speech": False, "elsewhere": "x"}[why]))
+        while self._off and self._off[0][0] < now - max(3.0, c.vad_elsewhere_s + c.vad_hold_s + 0.5):
+            self._off.popleft()
         return out
+
+    def _verdict(self, t: float, now: float) -> Any:
+        """True: speech in the frames that line up with the read at ``t``; False: none, and
+        the detector has heard past them; None: no detector (not running, or so far behind
+        that it would come too late); _WAIT: not heard yet."""
+
+        c = self.config
+        t1 = t + c.vad_after_s
+        got = self._speech_count(t - c.vad_before_s, t1, now)
+        if got is None:
+            # Not running -- or a capture that stalled for a moment, whose backlog will arrive
+            # with its own times: wait for it until the deadline.
+            return None if now - t >= c.vad_hold_s else _WAIT
+        hits, heard_to = got
+        if hits >= c.vad_min_frames:
+            return True
+        if heard_to >= t1:
+            return False
+        if now - t >= c.vad_hold_s:
+            return None
+        return _WAIT
+
+    def _elsewhere_read(self, raw: Optional[ChipReading], moving: bool) -> bool:
+        """The chip's speech flag with its overall direction well away from the face."""
+
+        deg = self.config.vad_elsewhere_deg
+        if raw is None or deg <= 0 or moving or not raw.speech:
+            return False
+        return abs(math.degrees(raw.angle - FRONT_RAD)) > deg
+
+    def _talk_elsewhere(self, t: float, now: float) -> bool:
+        """Someone else talking around the read at ``t``: vad_elsewhere_bursts separate bursts
+        of off-front flagged reads, each with speech in its frames, from vad_elsewhere_s before
+        to vad_elsewhere_ahead_s after it. Each _BURST_S of an unbroken run counts as another
+        burst (a stray read, or two in a row, from a learner in front is one)."""
+
+        c = self.config
+        if c.vad_elsewhere_deg <= 0:
+            return False
+        bursts, counted, unit_at = 0, False, -1e9
+        for u, starts in self._off:
+            if u < t - c.vad_elsewhere_s:
+                continue
+            if u > t + c.vad_elsewhere_ahead_s:
+                break
+            if starts or u - unit_at >= _BURST_S:
+                counted, unit_at = False, u
+            if counted:
+                continue
+            got = self._speech_count(u - c.vad_before_s, u + c.vad_after_s, now)
+            if got is not None and got[0] >= c.vad_min_frames:
+                bursts += 1
+                counted = True
+                if bursts >= c.vad_elsewhere_bursts:
+                    return True
+        return False
 
     def _session_edge(self, live: bool) -> None:
         self.detector.new_session()
         self._voice_seen_at = None
         self._stopped_at = None
         self._gate_run = False
+        self._refused_reads = 0
         self._held.clear()
-        self._speech_seen.clear()
+        self._off.clear()
+        self._last_off_seq = -9
         if self.vad is not None:
             try:
                 self.vad.set_active(live)
@@ -1055,7 +1205,8 @@ class BargeWatcher:
     def _log_episode(self, how: str, rows: list) -> None:
         """One line per duck: each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving/speech,
         energies in thousands, angles in degrees (90 = ahead of the head), moving 1 when the
-        self-motion guard applied, speech the speech gate's verdict (1, 0, - not running), t
+        self-motion guard applied, speech the speech gate's verdict (1 speech, 0 not speech,
+        x someone else talking, - not judged: nothing ahead, or no gate), t
         from the duck's first near read, then the face age. Numbers only, never audio."""
 
         start = next((t for t, _r, near, _m, _s in rows if near), rows[0][0])
@@ -1067,7 +1218,7 @@ class BargeWatcher:
             e0, e1 = r.energies if r.energies is not None else (-1000.0, -1000.0)
             az = ("/".join(str(round(math.degrees(a))) for a in r.azimuths)
                   if r.azimuths is not None else "-/-")
-            sp = "-" if speech is None else int(speech)
+            sp = "-" if speech is None else speech if isinstance(speech, str) else int(speech)
             parts.append(f"{t - start:+.2f}/{round(math.degrees(r.angle))}/{int(bool(r.speech))}/"
                          f"{round(e0 / 1000)}/{round(e1 / 1000)}/{az}/{int(near)}/{int(moving)}/{sp}")
         log.warning("[BARGE] episode %s near_rate=%.3f reads=%d face=%s %s", how,
@@ -1093,11 +1244,11 @@ class BargeWatcher:
         elif stage == "barge-cut":
             self.counters.cut_by_page += 1
 
-    def _speech(self, now: float) -> Optional[bool]:
+    def _speech_count(self, t0: float, t1: float, now: float) -> Optional[tuple]:
         if self.vad is None:
             return None
         try:
-            return self.vad.speech(now)
+            return self.vad.speech_count(t0, t1, now)
         except Exception:  # noqa: BLE001
             log.debug("speech gate read failed", exc_info=True)
             return None
@@ -1109,20 +1260,32 @@ class BargeWatcher:
         return ChipReading(angle=reading.angle, speech=False, energies=(0.0, 0.0),
                            azimuths=reading.azimuths)
 
-    def _refuse(self, reading: ChipReading, gate_down: bool) -> None:
-        """A run of sound ahead the speech gate refused: counted and logged once per run."""
+    def _refuse(self, reading: ChipReading, why: str) -> None:
+        """A read ahead the speech gate refused. A run of them that the chip alone would
+        have ducked for (duck_reads in a row, while listening) is counted and logged once."""
 
-        if self._gate_run or self.detector.state != BargeDetector.LISTEN:
+        if self.detector.state != BargeDetector.LISTEN:
+            return
+        self._refused_reads += 1
+        if self._gate_run or self._refused_reads < self.config.duck_reads:
             return
         self._gate_run = True
         angle = round(math.degrees(reading.angle))
-        if gate_down:
+        if why == "down":
             self.counters.no_speech_gate += 1
             log.warning("[BARGE] sound ahead (direction %s deg) but the speech gate is not "
                         "running: not ducking", angle)
+        elif why == "elsewhere":
+            self.counters.elsewhere += 1
+            log.warning("[BARGE] sound ahead (direction %s deg) while someone else is talking: "
+                        "not ducking", angle)
         else:
             self.counters.not_speech += 1
             log.warning("[BARGE] sound ahead (direction %s deg) is not speech: not ducking", angle)
+
+    def _end_refused_run(self) -> None:
+        self._refused_reads = 0
+        self._gate_run = False
 
     def _read_chip(self) -> Optional[ChipReading]:
         c = self.config
@@ -1161,6 +1324,7 @@ class BargeWatcher:
                 "sessions": c.sessions, "disabled_sessions": c.disabled_sessions,
                 "face_blocked": c.face_blocked,
                 "not_speech": c.not_speech, "no_speech_gate": c.no_speech_gate,
+                "elsewhere": c.elsewhere, "elsewhere_reads": c.elsewhere_reads,
                 "speech_gate": self._vad_status(),
                 "cut_by_page": c.cut_by_page, "skipped_by_page": c.skipped_by_page,
                 "reads": c.reads, "failed_reads": c.failed_reads, "last": c.last}

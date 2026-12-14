@@ -15,13 +15,20 @@ ducked or stopped the robot, head still or moving (only two clips of recorded ch
 speech, played from the interrupter's own spot), and a persistent interrupter in front was
 stopped as often as without the gate (6/10 head still at full voice).
 
-So barge-in counts a chip read only when this detector heard speech just before it
-(``speech``). The model is Silero VAD v6 (MIT licence, ``silero_vad.onnx``, 2.2 MB), run
-with onnxruntime on one thread: 1.9 ms per 32 ms frame on a CM4, about 6 % of one core,
-and only while a session is live.
+So barge-in counts a chip read only when this detector heard speech AT THE SAME TIME as it:
+each 32 ms frame carries the time its audio arrived (``speech_count(t0, t1)``), and the
+watcher asks about the frames that line up with each read (barge_in.py, ``_verdict``). The
+model is Silero VAD v6 (MIT licence, ``silero_vad.onnx``, 2.2 MB), run with onnxruntime on
+one thread: 1.9 ms per 32 ms frame on a CM4, about 6 % of one core, and only while a session
+is live.
 
-Everything here fails safe: no model, no onnxruntime, no pw-record, a capture that dies ->
-``speech`` answers None, barge-in does not act, and the robot talks as it always has.
+The detector has no direction: it hears the whole room. The watcher supplies the direction
+(the chip's, read by read), so speech from someone off to the side is told apart from a
+person in front (barge_in.py, "talk elsewhere").
+
+Everything here fails safe: no model, no onnxruntime, no pw-record, a capture that dies, a
+model that fails -> ``speech`` answers None, barge-in does not act, and the robot talks as it
+always has.
 """
 
 from __future__ import annotations
@@ -34,6 +41,7 @@ import subprocess
 import threading
 import time
 from collections import deque
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 log = logging.getLogger("emori.hostapp.speech_gate")
@@ -42,11 +50,24 @@ DEFAULT_MODEL = "/opt/emori/models/silero_vad.onnx"
 _RATE = 16000
 _FRAME = 512                       # samples per Silero frame at 16 kHz (32 ms)
 _FRAME_BYTES = _FRAME * 2          # s16 mono
+_FRAME_S = _FRAME / _RATE
 _CONTEXT = 64                      # samples of the previous frame Silero v5/v6 expects first
-_HISTORY = 96                      # frames kept (about 3 s)
+_HISTORY = 160                     # frames kept (about 5 s)
+# One read takes whatever the pipe holds: more than a Linux pipe's 64 KB, so a backlog always
+# comes out whole and its frames are stamped back from when it arrived.
+_READ_BYTES = 128 * 1024
 _STALE_S = 0.5                     # no frame for this long -> the detector is unavailable
 _RETRY_BACKOFF_S = 1.0
 _MAX_RETRIES = 5
+_CLOSE_WAIT_S = 1.0                # pw-record gets this long to exit before it is killed
+
+
+def bundled_model() -> str:
+    """The model shipped in the EMORI tree (deploy/robot/models), which every deploy -- the
+    quick, code-only one included -- puts on the robot: /opt/emori/deploy/robot/models/."""
+
+    return str(Path(__file__).resolve().parents[3] / "deploy" / "robot" / "models" /
+               "silero_vad.onnx")
 
 
 def capture_command(source: str = "", *, which: Callable[[str], Optional[str]] = shutil.which
@@ -101,10 +122,13 @@ class MicSpeech:
     """The speech detector's verdicts over the last few seconds, from its own thread.
 
     ``set_active(True)`` starts the capture (barge-in: when a session goes live) and
-    ``set_active(False)`` ends it. ``speech(now)``: True when at least ``min_frames`` frames
-    in the last ``window_s`` were speech (probability >= ``threshold``), False when the
-    detector is running and heard none, None when it is not running. ``now`` is on
-    ``clock`` (time.monotonic by default, the watcher's clock).
+    ``set_active(False)`` ends it. Each 32 ms frame is kept with the time its audio arrived
+    (on ``clock``, the watcher's clock; time.monotonic by default) and its probability.
+
+    ``speech_count(t0, t1)``: how many frames from t0 to t1 were speech (probability >=
+    ``threshold``) and how far the detector has heard (the last frame's time), or None when
+    it is not running. ``speech(now)``: True when at least ``min_frames`` frames in the last
+    ``window_s`` were speech, False when none were, None when it is not running.
     """
 
     def __init__(self, model_path: str = DEFAULT_MODEL, *, threshold: float = 0.5,
@@ -125,9 +149,9 @@ class MicSpeech:
         self._model: Any = None
         self._model_failed = False
         self._lock = threading.Lock()
+        self._ctl = threading.Lock()                       # start() and stop() one at a time
         self._frames: deque = deque(maxlen=_HISTORY)      # (t, prob)
         self._last_frame_at: Optional[float] = None
-        self._want = False
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._proc: Any = None
@@ -145,13 +169,30 @@ class MicSpeech:
     def start(self) -> bool:
         """Start the capture thread (no-op when running). False when it cannot run here."""
 
-        self._want = True
-        if self._thread is not None and self._thread.is_alive():
-            return True
-        if self._model is None and not self._load_model():
-            return False
+        with self._ctl:
+            return self._start()
+
+    def _start(self) -> bool:
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            if not self._stop.is_set():
+                return True                  # already capturing
+            # The last session's capture is still closing (stop() asked it to): wait for it,
+            # so two captures never share the model's state.
+            thread.join(timeout=_CLOSE_WAIT_S)
+            if thread.is_alive():
+                self._kill(self._proc)
+                thread.join(timeout=_CLOSE_WAIT_S)
+            if thread.is_alive():
+                log.warning("[BARGE] speech gate: the last capture has not closed; no speech "
+                            "gate this session (barge-in will not act)")
+                return False
+        # No microphone capture here (no PipeWire): say so before loading onnxruntime and the
+        # model for nothing.
         if self._spawn is None and not self._which("pw-record"):
             self._warn_once("nopw", "speech gate unavailable: pw-record not installed")
+            return False
+        if self._model_failed or (self._model is None and not self._load_model()):
             return False
         self._stop = threading.Event()
         with self._lock:
@@ -163,12 +204,15 @@ class MicSpeech:
         return True
 
     def stop(self) -> None:
-        self._want = False
+        with self._ctl:
+            self._stop_now()
+
+    def _stop_now(self) -> None:
         self._stop.set()
         proc = self._proc
         if proc is not None:
             try:
-                proc.terminate()
+                proc.terminate()             # our own pw-record child only, never another's
             except Exception:  # noqa: BLE001
                 pass
         with self._lock:
@@ -186,14 +230,24 @@ class MicSpeech:
         with self._lock:
             return self._fresh(self._clock())
 
-    def speech(self, now: Optional[float] = None) -> Optional[bool]:
+    def speech_count(self, t0: float, t1: float,
+                     now: Optional[float] = None) -> Optional[tuple[int, float]]:
+        """(speech frames whose audio arrived from t0 to t1, the last frame's time), or None
+        when the detector is not running (no frame for ``_STALE_S``)."""
+
         now = self._clock() if now is None else now
         with self._lock:
             if not self._fresh(now):
                 return None
-            since = now - self.window_s
-            hits = sum(1 for t, p in self._frames if t >= since and p >= self.threshold)
-        return hits >= self.min_frames
+            hits = sum(1 for t, p in self._frames if t0 <= t <= t1 and p >= self.threshold)
+            return hits, float(self._last_frame_at)
+
+    def speech(self, now: Optional[float] = None) -> Optional[bool]:
+        now = self._clock() if now is None else now
+        got = self.speech_count(now - self.window_s, now, now)
+        if got is None:
+            return None
+        return got[0] >= self.min_frames
 
     def _fresh(self, now: float) -> bool:
         return self._last_frame_at is not None and now - self._last_frame_at <= _STALE_S
@@ -206,7 +260,7 @@ class MicSpeech:
                 "frames": self.frames_total, "speech_frames": self.speech_frames_total,
                 "last_prob": None if last is None else round(last, 3),
                 "threshold": self.threshold, "window_s": self.window_s,
-                "min_frames": self.min_frames}
+                "min_frames": self.min_frames, "model_failed": self._model_failed}
 
     # -- feeding (the capture thread; tests call it directly) ----------------------------
     def feed_frame(self, frame: bytes, t: Optional[float] = None) -> float:
@@ -214,7 +268,8 @@ class MicSpeech:
         t = self._clock() if t is None else t
         with self._lock:
             self._frames.append((t, prob))
-            self._last_frame_at = t
+            if self._last_frame_at is None or t > self._last_frame_at:
+                self._last_frame_at = t
         self.frames_total += 1
         if prob >= self.threshold:
             self.speech_frames_total += 1
@@ -224,18 +279,25 @@ class MicSpeech:
     def _load_model(self) -> bool:
         if self._model_failed:
             return False
-        if not os.path.exists(self.model_path) and self._model_factory is SileroModel:
-            self._model_failed = True
-            self._warn_once("nomodel", f"speech gate unavailable: no model at {self.model_path}")
-            return False
+        path = self.model_path
+        if self._model_factory is SileroModel and not os.path.exists(path):
+            # Not installed by install.sh (a quick or offline deploy): the copy in the EMORI
+            # tree, unless another model was asked for (EMORI_BARGE_VAD_MODEL).
+            if path == DEFAULT_MODEL and os.path.exists(bundled_model()):
+                path = bundled_model()
+            else:
+                self._model_failed = True
+                self._warn_once("nomodel", f"speech gate unavailable: no model at {self.model_path}")
+                return False
         try:
-            self._model = self._model_factory(self.model_path)
+            self._model = self._model_factory(path)
         except Exception as e:  # noqa: BLE001 - no onnxruntime, a bad file: no gate
             self._model_failed = True
             self._warn_once("load", f"speech gate unavailable: {type(e).__name__}: {e}")
             return False
-        log.warning("[BARGE] speech gate: Silero VAD %s loaded (threshold %.2f, %d frames in %.2f s)",
-                    _short_sha(self.model_path), self.threshold, self.min_frames, self.window_s)
+        self.model_path = path
+        log.warning("[BARGE] speech gate: Silero VAD %s loaded from %s (threshold %.2f)",
+                    _short_sha(path), path, self.threshold)
         return True
 
     def _run(self, stop: threading.Event) -> None:
@@ -249,7 +311,8 @@ class MicSpeech:
                 self._warn_once("spawn", f"speech gate unavailable: {type(e).__name__}")
                 return
             self._proc = proc
-            got_any = False
+            fed_any = False
+            broken = False
             pending = bytearray()
             try:
                 self._model.reset()
@@ -257,31 +320,75 @@ class MicSpeech:
                 pass
             try:
                 out = proc.stdout
-                while not stop.is_set():
-                    chunk = out.read(_FRAME_BYTES) if out is not None else b""
+                while not stop.is_set() and not broken:
+                    try:
+                        chunk = out.read(_READ_BYTES) if out is not None else b""
+                    except Exception:  # noqa: BLE001 - a read error is a restart, never a crash
+                        log.debug("speech gate capture read failed", exc_info=True)
+                        break
                     if not chunk:
                         break
-                    got_any = True
+                    arrived = self._clock()
                     pending += chunk
-                    while len(pending) >= _FRAME_BYTES and not stop.is_set():
-                        self.feed_frame(bytes(pending[:_FRAME_BYTES]))
-                        del pending[:_FRAME_BYTES]
-            except Exception:  # noqa: BLE001 - a read or model error is a restart, never a crash
-                log.debug("speech gate capture failed", exc_info=True)
+                    whole = len(pending) // _FRAME_BYTES
+                    tail = len(pending) - whole * _FRAME_BYTES
+                    for i in range(whole):
+                        if stop.is_set():
+                            break
+                        # Each frame carries the time its audio arrived: a backlog read in one go
+                        # (the thread fell behind) is spread back over the time it covers, so
+                        # old speech never looks current.
+                        t = arrived - (tail + (whole - 1 - i) * _FRAME_BYTES) / (2 * _RATE)
+                        try:
+                            self.feed_frame(bytes(pending[i * _FRAME_BYTES:(i + 1) * _FRAME_BYTES]), t)
+                        except Exception as e:  # noqa: BLE001 - a model that fails stays failed
+                            broken = True
+                            self._model_failed = True
+                            self._warn_once("model", "speech gate unavailable: the model failed: "
+                                            f"{type(e).__name__}: {e}")
+                            break
+                        fed_any = True
+                    del pending[:whole * _FRAME_BYTES]
             finally:
-                try:
-                    proc.terminate()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._proc = None
-            if stop.is_set():
+                self._close(proc)
+                if self._proc is proc:
+                    self._proc = None
+            if stop.is_set() or broken:
                 return
-            retries = 0 if got_any else retries + 1
+            retries = 0 if fed_any else retries + 1
             if retries > _MAX_RETRIES:
                 self._warn_once("dies", "speech gate: the microphone capture keeps dying; giving up")
                 return
             if stop.wait(_RETRY_BACKOFF_S):
                 return
+
+    @staticmethod
+    def _close(proc: Any) -> None:
+        """End our own pw-record child and reap it: terminate, then kill if it lingers."""
+
+        try:
+            proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
+        wait = getattr(proc, "wait", None)
+        if wait is None:
+            return
+        try:
+            wait(timeout=_CLOSE_WAIT_S)
+        except Exception:  # noqa: BLE001 - still running: kill it
+            MicSpeech._kill(proc)
+
+    @staticmethod
+    def _kill(proc: Any) -> None:
+        if proc is None:
+            return
+        try:
+            proc.kill()
+            wait = getattr(proc, "wait", None)
+            if wait is not None:
+                wait(timeout=_CLOSE_WAIT_S)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _warn_once(self, key: str, message: str) -> None:
         if key in self._warned:

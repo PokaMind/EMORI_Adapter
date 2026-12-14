@@ -1203,7 +1203,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_BEFORE_S`, `EMORI_BARGE_VAD_AFTER_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_ELSEWHERE_DEG`, `EMORI_BARGE_VAD_ELSEWHERE_S`, `EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S`, `EMORI_BARGE_VAD_ELSEWHERE_BURSTS`, `EMORI_BARGE_SELFCHECK_GATED_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1236,20 +1236,35 @@ GATE wide: the 2026-12-11 rule, the flag OR beam energy over ENERGY with the chi
 direction within SECTOR_DEG. That direction only reads about +-58 deg (45 deg and 90 deg both
 read ~55, behind reads as front), so its sector let nearly anything through.
 Only SPEECH counts (VAD silero, the default since 2026-12-14): the chip's speech flag also rises
-for chairs dragged or squeaking, steps, doors and paper, so a read counts only when a speech
-detector on the microphone (Silero VAD, hostapp/speech_gate.py, MODEL at
-/opt/emori/models/silero_vad.onnx, installed by install.sh) heard speech: at least VAD_FRAMES
-32 ms frames at probability VAD_THRESHOLD or more within VAD_WINDOW_S. Its verdict runs about
-0.25 s behind the chip, so a read with sound ahead waits up to VAD_HOLD_S for it and then
-counts from its own time (an interruption still stops 0.9 s after it began). The detector runs
-only while a session is live (pw-record on the default source, or VAD_SOURCE; about 6 % of one
-CM4 core). No model, no onnxruntime or no capture: barge-in does not act and logs "[BARGE] ...
+for chairs dragged or squeaking, steps, doors and paper, so a read with sound ahead counts only
+when a speech detector on the microphone (Silero VAD, hostapp/speech_gate.py, MODEL at
+/opt/emori/models/silero_vad.onnx, installed by install.sh; without it the copy in the EMORI
+tree, deploy/robot/models/, which every deploy ships) heard speech at the same moment: at least
+VAD_FRAMES 32 ms frames at probability VAD_THRESHOLD or more whose audio arrived from
+VAD_BEFORE_S before the read to VAD_AFTER_S after it (the detector's first speech frame comes
+~0.2 s after the chip's first read of a voice). A read waits at most VAD_HOLD_S for that verdict
+and then counts from its own time (an interruption still stops 0.9 s after it began); a chair or
+a step more than ~0.2 s away from a word gets no credit from it. The detector hears the whole
+room, so talk elsewhere is checked too: VAD_ELSEWHERE_BURSTS separate bursts of reads with the
+chip's speech flag and its overall direction more than VAD_ELSEWHERE_DEG from front (head not
+moving fast), each with speech in its frames, from VAD_ELSEWHERE_S before a read ahead to
+VAD_ELSEWHERE_AHEAD_S after it, mean someone else is talking, and that read does not count --
+whether they began before the noise in front or with it (each 0.3 s of an unbroken run is
+another burst; 0 deg turns this off). Robot 1's direction bench (2026-12-13): talking from 45
+deg, 90 deg or far off, 2 bursts within 2.25 s came 0.1-1.4 s after they began; facing the
+robot from the front, never (at most one stray read or two in a row). Robot 4, a voice in
+front: 0 of 880 flagged reads more than 20 deg off with the head still or calm. The price: a
+learner talking to the robot while someone beside it talks -- or while a door, a chair or steps
+beside it win the chip's direction twice -- is not stopped for that moment. The detector runs only
+while a session is live (pw-record on the default source, or VAD_SOURCE; about 6 % of one CM4
+core). No model, no onnxruntime, no capture, a model that fails, or a detector so far behind
+that its verdict would come after VAD_HOLD_S: barge-in does not act and logs "[BARGE] ...
 speech gate is not running". VAD off: the chip alone decides (chairs and steps ahead then dip
 and stop the robot). Robot 4, 2026-12-14, voice at 100 %, 18 room sounds played in front of it
 (chair scrapes and squeaks, footsteps, a door, claps, knocks, keys, paper, a zip, recorded
-chatter): the chip alone ducked for 16 and stopped for 11; with the speech gate no non-speech
-sound ducked or stopped it, still or moving (only the recorded chatter, speech played from the
-interrupter's spot, did).
+chatter): the chip alone ducked for 16 and stopped for 11; with the speech gate none of the 16
+non-speech sounds ducked or stopped it, still or moving (only the recorded chatter, speech
+played from the interrupter's spot, did).
 With `on`, the voice stream DUCK_NODE plays at VOICE_VOLUME (wpctl), full by default since
 2026-12-14 (owner: 100 % is barely enough for a room to hear). The echo canceller still strips
 a voice that overlaps the robot's loud syllables, so at full volume an interruption is heard in
@@ -1268,14 +1283,17 @@ Even `on` only dips or stops while the session page's caps report says `barge: 1
 kiosk tuning barge_v1); any other page leaves it observing. The voice comes back up at once
 when the page reports it skipped the barge (intro, re-prompt, ending), when the reply ends, or
 after STOP_GRACE_S if the page said nothing. Never during the spoken goodbye and summary or an
-add-on mode. If over 30% of the chip reads taken while the robot speaks hear speech (judged
-once 10 s have been read), barge-in stays off for the rest of that session.
+add-on mode. If over 30% of the chip reads taken while the robot speaks hear speech ahead
+(judged on the chip's own reads, before the speech gate, once 10 s have been read -- 20 s,
+SELFCHECK_GATED_S, with the speech gate on, so people sitting down during the intro cannot
+decide it alone), barge-in stays off for the rest of that session.
 Every dip is logged when it ends as one line `[BARGE] episode stop|release near_rate= reads=
 face=` with each read as +t/angle/flag/beam0/beam1/az0/az1/near/moving/speech (energies in
 thousands, angles in degrees with 90 ahead, moving 1 under the self-motion guard, speech the
-speech gate's verdict 1/0/-, t from the first speech read; a few reads before the dip
-included). A run of sound ahead the gate refused is logged once: "[BARGE] sound ahead (direction
-N deg) is not speech: not ducking".
+speech gate's verdict: 1 speech, 0 not speech, x someone else talking, - not judged; t from the
+first speech read; a few reads before the dip included). A run of sound ahead the gate refused
+(DUCK_READS reads in a row) is logged once: "[BARGE] sound ahead (direction N deg) is not speech:
+not ducking", or "... while someone else is talking: not ducking".
 Numbers only, never audio.
 on (the default since 2026-12-13, when the owner made robot 1's settings every robot's, barge-in
 included once it was proven there), observe (decide and log "would duck / would stop", touch

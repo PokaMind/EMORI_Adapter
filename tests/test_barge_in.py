@@ -638,7 +638,8 @@ class _Chip:
 
 
 class _Speech:
-    """The speech gate's double: ``speech`` answers ``heard`` (True, False or None)."""
+    """The speech gate's double: every frame is speech (``heard`` True), none is (False), or
+    the detector is not running (None); it has always heard up to ``now``."""
 
     def __init__(self, heard=True):
         self.heard = heard
@@ -647,11 +648,56 @@ class _Speech:
     def set_active(self, active):
         self.active.append(active)
 
-    def speech(self, now=None):
-        return self.heard
+    def speech_count(self, t0, t1, now):
+        if self.heard is None:
+            return None
+        return (99 if self.heard else 0), now
 
     def status(self):
         return {"available": self.heard is not None}
+
+
+class _Timeline(_Speech):
+    """The speech gate as Silero behaves on the robot: 32 ms frames, speech frames from 0.2 s
+    after a voice starts (in the chip's time) to 0.15 s after it ends, heard ``behind`` s
+    late. ``voices``: (start, end) of each voice, anyone's, anywhere in the room."""
+
+    LAG, HANG, FRAME = 0.2, 0.15, 0.032
+
+    def __init__(self, voices=(), behind=0.03):
+        super().__init__(True)
+        self.voices = list(voices)
+        self.behind = behind
+
+    def speech_count(self, t0, t1, now):
+        heard_to = now - self.behind
+        if self.behind > 0.5:
+            return None                      # stale: not running
+        hits, k = 0, math.ceil(t0 / self.FRAME)
+        while k * self.FRAME <= min(t1, heard_to):
+            f = k * self.FRAME
+            if any(s + self.LAG <= f <= e + self.HANG for s, e in self.voices):
+                hits += 1
+            k += 1
+        return hits, heard_to
+
+
+def _side(deg: float = 40.0) -> ChipReading:
+    """Someone talking off to the side: the flag on, the overall direction ``deg`` away."""
+    a = FRONT + math.radians(deg)
+    return ChipReading(angle=a, speech=True, energies=(2.0e5, 0.0), azimuths=(a, a))
+
+
+def _script(w, chip, until, reading_at, step=0.055, start=0.0):
+    """Tick from ``start`` to ``until``, the chip reading ``reading_at(t)``; (t, action) list."""
+    out, t = [], start
+    while t < until:
+        chip.reading = reading_at(t)
+        a = w.tick(t)
+        if a:
+            out.append((round(t, 3), a))
+        t += step
+    return out
 
 
 class _Ducker:
@@ -691,10 +737,13 @@ def _watcher(mode=ON, page_can_stop=True, **kw):
         state.dropped += 1
 
     chip, ducker = _Chip(), _Ducker()
+    # The watcher's own tests run with an instant speech detector; the talk-elsewhere look-ahead
+    # (free on the robot, where Silero's verdict comes later than it) has its own tests below.
+    default = (BargeConfig(vad_elsewhere_ahead_s=0.0) if "vad" not in kw else BargeConfig())
     w = BargeWatcher(mode, session_live=lambda: state.live, robot_speaking=lambda: state.voice,
                      send_stop=kw.pop("send_stop", send_stop), drop_stop=drop_stop,
                      face_age=kw.pop("face_age", lambda: 1.0),
-                     config=kw.pop("config", BargeConfig()), chip=chip, ducker=ducker,
+                     config=kw.pop("config", default), chip=chip, ducker=ducker,
                      vad=kw.pop("vad", _Speech()), **kw)
     if page_can_stop:
         w.on_page_stage("caps", {"type": "pokamind_emori_dbg", "stage": "caps", "endAck": 1,
@@ -1005,14 +1054,16 @@ def test_a_sound_ahead_that_is_not_speech_never_ducks_or_stops(caplog):
     assert state.stops == 0 and not any(e.startswith("duck") for e in ducker.events)
     assert w.counters.not_speech == 1                     # one run, logged once
     assert sum("is not speech" in r.getMessage() for r in caplog.records) == 1
-    assert w.detector.near_rate == 0.0                    # the self-check never sees it either
+    # The self-check judges the chip's own reads, gate or no gate (an echo that leaks into
+    # the chip must still turn barge-in off).
+    assert w.detector.near_rate > 0.5
 
 
 def test_speech_ahead_still_ducks_then_stops():
     w, state, chip, ducker = _watcher(vad=_Speech(True))
     _, t = _ticks(w, 0.0, 3)
     chip.reading = _near()
-    actions, _ = _ticks(w, t, 20)
+    actions, _ = _ticks(w, t, 26)
     assert DUCK in actions and STOP in actions and state.stops == 1
 
 
@@ -1047,15 +1098,154 @@ def test_the_gate_runs_only_while_a_session_is_live():
     assert vad.active == [True, False, True, False]
 
 
-def test_a_gate_that_turns_speech_on_mid_run_counts_from_then():
-    vad = _Speech(False)
+def test_noise_ahead_long_before_the_words_gets_no_credit():
+    # 1 s of a chair ahead, then the learner speaks from 1.0 s to 3.0 s: the reads of the chair
+    # more than ~0.2 s before the voice stay out, so the stop clock starts with the voice.
+    vad = _Timeline([(1.0, 3.0)])
     w, state, chip, ducker = _watcher(vad=vad)
+    acts = _script(w, chip, 3.5, lambda t: _near() if t < 3.0 else _quiet())
+    duck = next(t for t, a in acts if a == DUCK)
+    stop = next(t for t, a in acts if a == STOP)
+    assert w.detector._run_start >= 0.8
+    assert 1.15 <= duck <= 1.7 and stop >= w.detector._run_start + 0.9
+
+
+def test_a_short_word_right_after_a_chair_only_ducks():
+    # A 0.3 s chair ahead, then a 0.65 s answer ("vale, d'acord"): before 2026-12-14 evening the
+    # chair's reads counted as speech and the two together lasted long enough to stop the robot.
+    vad = _Timeline([(1.35, 2.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+    acts = _script(w, chip, 3.5, lambda t: _near() if 1.0 <= t < 2.0 else _quiet())
+    assert DUCK in [a for _t, a in acts] and STOP not in [a for _t, a in acts]
+    assert state.stops == 0
+
+
+def test_a_short_word_right_before_a_chair_only_ducks():
+    vad = _Timeline([(1.0, 1.6)])
+    w, state, chip, ducker = _watcher(vad=vad)
+    acts = _script(w, chip, 3.5, lambda t: _near() if 1.0 <= t < 2.0 else _quiet())
+    assert STOP not in [a for _t, a in acts] and state.stops == 0
+
+
+def test_someone_talking_at_the_side_does_not_let_a_chair_in_front_through(caplog):
+    # Two people chat beside the robot (the chip puts them 40 deg off) from 0.5 s to 4 s; a
+    # chair is dragged in front of it from 1.5 s to 2.6 s. The detector hears speech the whole
+    # time -- someone else's.
+    vad = _Timeline([(0.5, 4.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+
+    def reading(t):
+        if 1.5 <= t < 2.6:
+            return _near()
+        return _side() if 0.5 <= t < 4.0 else _quiet()
+
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.barge_in"):
+        acts = _script(w, chip, 5.0, reading)
+    assert acts == [] and state.stops == 0
+    assert w.counters.elsewhere == 1 and w.status()["elsewhere"] == 1
+    assert w.status()["elsewhere_reads"] > 10
+    assert sum("someone else is talking" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_once_the_other_person_stops_the_learner_can_interrupt():
+    vad = _Timeline([(0.5, 1.5), (4.0, 6.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+
+    def reading(t):
+        if 0.5 <= t < 1.5:
+            return _side()
+        return _near() if 4.0 <= t < 6.0 else _quiet()
+
+    acts = [a for _t, a in _script(w, chip, 6.5, reading)]
+    assert DUCK in acts and STOP in acts and state.stops == 1
+
+
+def test_the_learner_alone_still_ducks_then_stops():
+    vad = _Timeline([(1.0, 3.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+    acts = _script(w, chip, 3.5, lambda t: _near() if 1.0 <= t < 3.0 else _quiet())
+    duck = next(t for t, a in acts if a == DUCK)
+    stop = next(t for t, a in acts if a == STOP)
+    assert duck <= 1.7 and stop <= 2.3 and state.stops == 1
+
+
+def test_talk_elsewhere_needs_three_reads_and_not_a_moving_head():
+    # Two stray reads off to the side (robot 1: a learner facing it from the front once gave
+    # two in a row) do not block the learner; nor do side reads taken while the head turns fast.
+    vad = _Timeline([(0.9, 3.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+    acts = [a for _t, a in _script(w, chip, 3.5, lambda t: _side() if 1.0 <= t < 1.11 else
+                                   (_near() if 1.11 <= t < 3.0 else _quiet()))]
+    assert STOP in acts and w.counters.elsewhere_reads == 2
+    moving = {"age": None}
+    vad2 = _Timeline([(0.5, 3.0)])
+    w2, state2, chip2, _d = _watcher(vad=vad2, self_motion=lambda: moving["age"])
+
+    def reading(t):
+        moving["age"] = 0.1 if t < 1.0 else None
+        return _side() if t < 1.0 else (_near() if t < 3.0 else _quiet())
+
+    acts2 = [a for _t, a in _script(w2, chip2, 3.5, reading, start=0.5)]
+    assert STOP in acts2 and w2.counters.elsewhere == 0
+
+
+def test_talk_elsewhere_can_be_turned_off():
+    vad = _Timeline([(0.5, 4.0)])
+    w, state, chip, ducker = _watcher(vad=vad, config=BargeConfig(vad_elsewhere_deg=0.0))
+    acts = [a for _t, a in _script(w, chip, 5.0, lambda t: _near() if 1.5 <= t < 2.6 else
+                                   (_side() if 0.5 <= t < 4.0 else _quiet()))]
+    assert DUCK in acts                     # the old room-wide gate
+    assert w.counters.elsewhere == 0
+
+
+def test_a_detector_that_runs_late_still_judges_each_read_by_its_audio_time():
+    # The capture fell 0.45 s behind: its frames still carry the time their audio arrived, so
+    # the verdicts come late but right -- the voice counts, the chair before it does not.
+    vad = _Timeline([(1.0, 3.0)], behind=0.45)
+    w, state, chip, ducker = _watcher(vad=vad)
+    acts = _script(w, chip, 4.0, lambda t: _near() if t < 3.0 else _quiet())
+    assert STOP in [a for _t, a in acts] and w.detector._run_start >= 0.8
+    # ...and a chair alone is refused: too late to call it "not speech" within vad_hold_s,
+    # so it counts as no gate -- refused all the same.
+    vad2 = _Timeline([], behind=0.45)
+    w2, state2, chip2, _d = _watcher(vad=vad2)
+    assert _script(w2, chip2, 3.0, lambda t: _near()) == [] and w2.counters.no_speech_gate == 1
+
+
+def test_a_stale_detector_counts_as_not_running(caplog):
+    vad = _Timeline([(0.0, 5.0)], behind=0.6)
+    w, state, chip, ducker = _watcher(vad=vad)
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.barge_in"):
+        acts = _script(w, chip, 3.0, lambda t: _near())
+    assert acts == [] and w.counters.no_speech_gate == 1
+
+
+def test_a_robot_that_hears_itself_still_turns_barge_in_off():
+    # The robot's echo leaks into the chip ahead on every read; the detector (rightly) hears
+    # no speech in it. The self-check must still see those reads and switch barge-in off, or
+    # the first word from anyone would credit a run of echo.
+    w, state, chip, ducker = _watcher(vad=_Speech(False))
     chip.reading = _near()
-    actions, t = _ticks(w, 0.0, 10)
-    assert not any(actions)
-    vad.heard = True                                       # the person's words reach the mic
-    actions, _ = _ticks(w, t, 25)
-    assert actions.index(DUCK) <= 2 and STOP in actions
+    _ticks(w, 0.0, 330)                                  # 18 s of robot speech: not judged yet
+    assert not w.detector.disabled
+    _ticks(w, 18.15, 60)                                 # past selfcheck_gated_s (20 s)
+    assert w.detector.disabled and w.counters.disabled_sessions == 1
+
+
+def test_noise_while_people_sit_down_does_not_switch_barge_in_off():
+    # The intro: 4 s of chairs and steps ahead in the first 11 s, then a quiet room. Counted by
+    # the self-check (raw reads), but with the gate on it judges only after 20 s.
+    w, state, chip, ducker = _watcher(vad=_Speech(False))
+    _script(w, chip, 30.0, lambda t: _near() if t < 4.0 else _quiet())
+    assert not w.detector.disabled
+
+
+def test_single_read_blips_are_not_logged_as_refused_runs(caplog):
+    w, state, chip, ducker = _watcher(vad=_Speech(False))
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.barge_in"):
+        acts = _script(w, chip, 4.0, lambda t: _near() if round(t / 0.055) % 2 else _quiet())
+    assert acts == [] and w.counters.not_speech == 0
+    assert not any("is not speech" in r.getMessage() for r in caplog.records)
 
 
 def test_the_status_reports_the_gate():
@@ -1077,8 +1267,35 @@ def test_the_gate_is_on_by_default_and_can_be_turned_off(monkeypatch):
     monkeypatch.setenv("EMORI_BARGE_VAD_THRESHOLD", "0.7")
     monkeypatch.setenv("EMORI_BARGE_VAD_FRAMES", "3")
     monkeypatch.setenv("EMORI_BARGE_VAD_WINDOW_S", "0.4")
+    monkeypatch.setenv("EMORI_BARGE_VAD_BEFORE_S", "0.1")
+    monkeypatch.setenv("EMORI_BARGE_VAD_AFTER_S", "0.5")
+    monkeypatch.setenv("EMORI_BARGE_VAD_HOLD_S", "0.8")
+    monkeypatch.setenv("EMORI_BARGE_VAD_ELSEWHERE_DEG", "30")
+    monkeypatch.setenv("EMORI_BARGE_VAD_ELSEWHERE_S", "1.5")
+    monkeypatch.setenv("EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S", "0.3")
+    monkeypatch.setenv("EMORI_BARGE_VAD_ELSEWHERE_BURSTS", "3")
+    monkeypatch.setenv("EMORI_BARGE_SELFCHECK_GATED_S", "30")
     cfg = BargeConfig.from_env()
     assert (cfg.vad_threshold, cfg.vad_min_frames, cfg.vad_window_s) == (0.7, 3, 0.4)
+    assert (cfg.vad_before_s, cfg.vad_after_s, cfg.vad_hold_s) == (0.1, 0.5, 0.8)
+    assert (cfg.vad_elsewhere_deg, cfg.vad_elsewhere_s, cfg.vad_elsewhere_ahead_s,
+            cfg.vad_elsewhere_bursts, cfg.selfcheck_gated_s) == (30.0, 1.5, 0.3, 3, 30.0)
+    d = BargeConfig()
+    assert (d.vad_before_s, d.vad_after_s, d.vad_hold_s) == (0.05, 0.4, 0.7)
+    assert (d.vad_elsewhere_deg, d.vad_elsewhere_s, d.vad_elsewhere_ahead_s,
+            d.vad_elsewhere_bursts, d.selfcheck_gated_s) == (25.0, 2.0, 0.25, 2, 20.0)
+
+
+def test_gate_settings_that_cannot_work_together_fall_back(monkeypatch, caplog):
+    monkeypatch.setenv("EMORI_BARGE_VAD_AFTER_S", "0.1")
+    monkeypatch.setenv("EMORI_BARGE_VAD_HOLD_S", "0.2")
+    monkeypatch.setenv("EMORI_BARGE_VAD_BEFORE_S", "0.0")
+    monkeypatch.setenv("EMORI_BARGE_VAD_FRAMES", "30")
+    with caplog.at_level(logging.WARNING, logger="emori.hostapp.barge_in"):
+        cfg = BargeConfig.from_env()
+    assert cfg.vad_hold_s == 0.4                 # after + 0.3: time for a verdict
+    assert cfg.vad_min_frames == 3               # a 0.1 s window holds 3 frames
+    assert sum("using" in r.getMessage() for r in caplog.records) == 2
 
 
 def test_with_the_gate_off_the_chip_alone_decides():
@@ -1087,3 +1304,60 @@ def test_with_the_gate_off_the_chip_alone_decides():
     chip.reading = _near()
     actions, _ = _ticks(w, 0.0, 20)
     assert DUCK in actions and STOP in actions
+
+
+def test_side_talk_that_starts_with_a_chair_in_front_does_not_stop_the_robot():
+    # The other person starts talking just as a chair is dragged in front (1.5-2.6 s): they win
+    # the chip's direction now and then during the scrape, and all of it afterwards. Their
+    # speech must not carry the chair to a stop (the review's v2 case: it did, 5-34 of 40).
+    vad = _Timeline([(1.45, 4.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+    k = {"n": 0}
+
+    def reading(t):
+        k["n"] += 1
+        if 1.5 <= t < 2.6:
+            return _side() if k["n"] % 6 == 0 else _near()
+        return _side() if 2.6 <= t < 4.0 else _quiet()
+
+    acts = [a for _t, a in _script(w, chip, 5.0, reading)]
+    assert STOP not in acts and state.stops == 0
+    assert w.counters.elsewhere >= 1
+
+
+def test_a_capture_that_stalls_for_a_moment_still_counts_the_learner():
+    # The capture stalls 0.6 s mid-interruption (no frames: "not running"), then its backlog
+    # arrives stamped with its own times: the reads held meanwhile are judged on it.
+    class _Stall(_Timeline):
+        def speech_count(self, t0, t1, now):
+            if 1.3 <= now < 1.9:
+                return None
+            return super().speech_count(t0, t1, now)
+
+    w, state, chip, ducker = _watcher(vad=_Stall([(1.0, 3.0)]))
+    acts = [a for _t, a in _script(w, chip, 3.5, lambda t: _near() if 1.0 <= t < 3.0 else _quiet())]
+    assert STOP in acts                # (reads older than vad_hold_s by then are refused)
+
+
+def test_steps_beside_the_robot_during_the_learners_words_hold_the_stop_back():
+    # The documented price of talk elsewhere: the detector cannot tell whose speech it hears,
+    # so steps beside the robot that win the chip's direction (with the flag) while the learner
+    # talks look like a second talker, and the robot is not stopped for that moment.
+    vad = _Timeline([(1.0, 3.0)])
+    w, state, chip, ducker = _watcher(vad=vad)
+    k = {"n": 0}
+
+    def reading(t):
+        k["n"] += 1
+        if 1.0 <= t < 3.0:
+            return _side(60.0) if k["n"] % 7 == 0 else _near()
+        return _quiet()
+
+    acts = [a for _t, a in _script(w, chip, 3.5, reading)]
+    assert STOP not in acts
+    # ...one step alone (a single burst) does not
+    vad2 = _Timeline([(1.0, 3.0)])
+    w2, state2, chip2, _d = _watcher(vad=vad2)
+    acts2 = [a for _t, a in _script(w2, chip2, 3.5, lambda t: _side(60.0) if 1.5 <= t < 1.56 else
+                                    (_near() if 1.0 <= t < 3.0 else _quiet()))]
+    assert STOP in acts2
