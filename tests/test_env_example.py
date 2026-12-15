@@ -255,6 +255,33 @@ def test_face_lookat_ships_fail_closed_and_privacy_is_stated_not_assumed():
     assert "no image, crop, embedding or identity" in block
 
 
+def test_the_yield_barge_knobs_ship_commented_out_with_the_code_defaults():
+    """yield_v1 (hostapp/barge_in.py): the style and its four timings sit in the barge block,
+    commented out at the code's own defaults, and in docs/configuration.md's barge heading."""
+
+    from emori_adapter.hostapp.barge_in import BargeConfig
+
+    text = _ENV_EXAMPLE.read_text(encoding="utf-8")
+    docs = (_ENV_EXAMPLE.parent / "docs" / "configuration.md").read_text(encoding="utf-8")
+    barge = next(line for line in docs.splitlines() if line.startswith("### `EMORI_BARGE_IN`"))
+    d = BargeConfig()
+    shipped = {
+        "EMORI_BARGE_STYLE": d.style,
+        "EMORI_BARGE_YIELD_CONFIRM_S": d.yield_confirm_s,
+        "EMORI_BARGE_YIELD_SILENCE_S": d.yield_silence_s,
+        "EMORI_BARGE_YIELD_MAX_S": d.yield_max_s,
+        "EMORI_BARGE_YIELD_REARM_S": d.yield_rearm_s,
+    }
+    assert text.index("#EMORI_BARGE_STOP_GRACE_S=") < text.index("#EMORI_BARGE_STYLE=")
+    for name, default in shipped.items():
+        assert _assignments(name) == [], name
+        line = next(x for x in text.splitlines() if x.startswith(f"#{name}="))
+        value = line.split("=", 1)[1].strip()
+        assert (value == default) if isinstance(default, str) else float(value) == default, name
+        assert f"`{name}`" in barge, name
+    assert d.style == "duck"            # the yield style is never on by default
+
+
 def test_no_key_is_assigned_twice():
     """python-dotenv AND systemd's EnvironmentFile both take the LAST assignment.
 
