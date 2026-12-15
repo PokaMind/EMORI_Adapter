@@ -80,7 +80,7 @@ does when the reply ends or after ``stop_grace_s``, whichever is first.
 face, the speech detector), the hub publishes ``pause`` on an event channel that the session
 shell long-polls (GET /api/barge/events, speech_api.py), and the page fades the reply to
 silence and holds it. With the robot silent the chip hears the learner cleanly (bench:
-~90 % of their frames, against ~10 % at full voice), so the hub decides within about a
+~90 % of their frames, against ~10-20 % at full voice), so the hub decides within about a
 second: ``commit`` (their speech went on: the reply is over and the learner has the turn) or
 ``resume`` (a backchannel, a cough: the page restarts the reply at the interrupted word).
 This needs a page whose caps report says ``yield: 1``. A page that does not report the pause
