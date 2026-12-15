@@ -462,10 +462,18 @@ class RobotPlayer:
     # Every wait is sliced this fine so a preempting sentence (generation guard) or a
     # shutdown is honoured within one slice, not at the end of a 1.2 s goto.
     _SLICE_S = 0.05
+    # yield_v1 (hostapp/barge_in.py, EMORI_BARGE_STYLE=yield): while the page holds a paused
+    # reply, no recorded move plays on or starts, a plan settles at once and lingers still,
+    # so the robot listens with its head on the learner (the node composes a goto onto the
+    # face it holds; a recorded move plays inside the daemon and takes the head off it). At
+    # most this long per hold: a hub that never lets go cannot freeze the robot (the page
+    # itself resumes after 2.5 s).
+    _BARGE_HOLD_MAX_S = 3.0
 
     def __init__(self, client, *, gravity_comp: bool = False, voice=None) -> None:
         self._client = client
         self._gravity_comp = gravity_comp
+        self._barge_until = 0.0
         # The robot's own voice as a live signal (VoiceLink) or None: with it, batches
         # whose intents carry ``speech=True`` start when the voice starts, pace their
         # beats on syllable onsets and settle when the voice stops; without it the
@@ -560,6 +568,17 @@ class RobotPlayer:
 
         if self._cover_until == held_until:
             self._cover_until = 0.0
+
+    def barge_hold(self, on: bool) -> None:
+        """yield_v1: the page holds the reply paused (``on``), or let it go."""
+
+        self._barge_until = time.monotonic() + self._BARGE_HOLD_MAX_S if on else 0.0
+        if on:
+            self._wake_event.set()
+
+    @property
+    def barge_held(self) -> bool:
+        return time.monotonic() < self._barge_until
 
     def _clear_busy_if_idle(self) -> None:
         """Clear only if a producer did not race in with another batch."""
@@ -846,6 +865,8 @@ class RobotPlayer:
         def ended() -> bool:
             if yields is not None and yields():
                 return True
+            if self.barge_held:
+                return True               # yield_v1: the reply paused: go and settle
             return (voice is not None and voice_seen
                     and voice.silent_for_s() >= self._voice_end_s)
 
@@ -866,9 +887,12 @@ class RobotPlayer:
                 if not voice_seen and ours():
                     voice_seen = True
                     note_voice_seen()
-                if voice_seen and i < n - 1 and voice.silent_for_s() >= self._voice_end_s:
+                if voice_seen and i < n - 1 and (self.barge_held or
+                                                 voice.silent_for_s() >= self._voice_end_s):
                     # The sentence is over: whatever remains of the plan is motion after
-                    # the voice, so perform the settle NOW and nothing else.
+                    # the voice, so perform the settle NOW and nothing else. So is a reply
+                    # the page holds paused (yield_v1); a plan whose voice has not come yet
+                    # keeps waiting for it below, and performs when the reply resumes.
                     voice_cut = True
                     i = n - 1
                     it = intents[i]
@@ -896,7 +920,7 @@ class RobotPlayer:
                         no_voice = True
                         i = n - 1
                         it = intents[i]
-                elif (i == n - 1 and n > 1 and voice_seen
+                elif (i == n - 1 and n > 1 and voice_seen and not self.barge_held
                         and voice.silent_for_s() < self._voice_end_s):
                     # The plan's estimate ran out but the voice is still speaking this
                     # sentence: sustain with voice-paced micro-beats until it stops (or
@@ -918,10 +942,20 @@ class RobotPlayer:
                         if self._pace_wait(beat, guard, voice, speech_batch, ended):
                             break
                         continue          # re-evaluate: voice ended -> settle, else another beat
+            elif i < n - 1 and self.barge_held:
+                # yield_v1, a batch with no voice to lock to: the settle now, nothing else.
+                voice_cut = True
+                i = n - 1
+                it = intents[i]
             issued = i
             if tap is not None and not plan_started and not no_voice:
                 plan_started = True
                 tap.put((STARTED, plan, time.monotonic()))
+            if it.kind == "play_recorded" and self.barge_held:
+                # yield_v1: no recorded move starts while the reply is paused.
+                motion_trace.emit("recorded_skip", plan=plan, i=i, by="barge")
+                i += 1
+                continue
             if it.kind == "play_recorded":
                 # A Pollen recorded move runs INSIDE the daemon for its full length, so
                 # the per-intent sleep cannot pace it. Wait in slices, re-checking the
@@ -961,6 +995,9 @@ class RobotPlayer:
                         if yields is not None and yields():
                             cut_by = "preempt"
                             break
+                        if self.barge_held:
+                            cut_by = "barge"        # yield_v1: the reply paused under it
+                            break
                         if voice is not None:
                             if voice.active_since(batch_t0):
                                 if not voice_seen:
@@ -979,10 +1016,11 @@ class RobotPlayer:
                                 stop(uuid)
                         except Exception:  # noqa: BLE001
                             pass
-                        if cut_by != "voice_end":
+                        if cut_by not in ("voice_end", "barge"):
                             recorded_preempted = True
                             break
-                        # The voice stopped under the move: settle, skip the rest.
+                        # The voice stopped under the move (or the reply paused): settle,
+                        # skip the rest.
                         voice_cut = True
                         i = n - 1
                         continue
@@ -1023,6 +1061,12 @@ class RobotPlayer:
             while time.monotonic() < min(linger_until, hard_stop):
                 if self._revoked(guard):
                     break
+                if self.barge_held:
+                    # yield_v1: the reply is paused, so still -- and lingering, so a resumed
+                    # reply gets its beats back.
+                    linger_until = max(linger_until, time.monotonic() + self._LINGER_S)
+                    self._stop.wait(self._SLICE_S)
+                    continue
                 if voice.silent_for_s() < self._voice_end_s and voice.active:
                     while (voice.silent_for_s() < self._voice_end_s
                            and time.monotonic() < hard_stop and not self._revoked(guard)):
@@ -2531,6 +2575,30 @@ class LiveDriver:
         if callable(wake):
             wake()
 
+    def on_barge_yield(self, kind: str) -> None:
+        """yield_v1 (barge_in.BargeWatcher.set_body): ``"pause"`` while the page holds the
+        reply paused to listen, anything else when it resumes, commits or skips.
+
+        While held the reply's plan settles at once, no recorded move plays on or starts
+        and the engagement lane starts nothing, so the robot listens still, its head on the
+        learner. The player caps a hold (RobotPlayer._BARGE_HOLD_MAX_S), so a lost "end"
+        never freezes the robot.
+        """
+
+        on = kind == "pause"
+        hold = getattr(self.player, "barge_hold", None)
+        if callable(hold):
+            try:
+                hold(on)
+            except Exception:  # noqa: BLE001 - the body is never worth a barge-in decision
+                log.debug("barge hold failed", exc_info=True)
+        motion_trace.emit("barge_hold", on=on)
+        with self._lock:
+            self.counters["barge_hold" if on else "barge_release"] += 1
+
+    def _barge_held(self) -> bool:
+        return getattr(self.player, "barge_held", False) is True
+
     def _submit_engagement(self, intents: list, sig: DerivedSignals) -> None:
         """Per-cycle motion, arbitrated against the per-sentence cue lane.
 
@@ -2557,6 +2625,13 @@ class LiveDriver:
             motion_trace.emit("engagement", action="held_ending")
             with self._lock:
                 self.counters["engagement_held_ending"] += 1
+            return
+        if self._barge_held():
+            # yield_v1: the reply is paused while the robot listens -- a nod or a lean-in
+            # now would be the robot gesturing over the learner it stopped for.
+            motion_trace.emit("engagement", action="held_barge")
+            with self._lock:
+                self.counters["engagement_held_barge"] += 1
             return
         if self.hold_motion_while_listening and self._learner_has_floor():
             self._hold_engagement(intents)
