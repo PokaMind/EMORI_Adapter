@@ -1211,7 +1211,7 @@ the same direction. `/api/status` reports it under `mic_gate`. Takes a restart.
 
 Shipped in `.env.example` as `#EMORI_MIC_GATE=off`, `#EMORI_MIC_GATE_HALF_WIDTH_DEG=50`, `#EMORI_MIC_GATE_FACE_HOLD_S=8`, `#EMORI_MIC_GATE_CLOSE_AFTER_S=0.3`, `#EMORI_MIC_GATE_REOPEN_AFTER_S=1.5`.
 
-### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_FACE_REPLY_S`, `EMORI_BARGE_FACE_REPLY_MAX_S`, `EMORI_BARGE_SPEAKING_HOLD_S`, `EMORI_BARGE_REPLY_GAP_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_HOLD_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_BEFORE_S`, `EMORI_BARGE_VAD_AFTER_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_ELSEWHERE_DEG`, `EMORI_BARGE_VAD_ELSEWHERE_S`, `EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S`, `EMORI_BARGE_VAD_ELSEWHERE_BURSTS`, `EMORI_BARGE_SELFCHECK_GATED_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`, `EMORI_BARGE_STYLE`, `EMORI_BARGE_YIELD_CONFIRM_S`, `EMORI_BARGE_YIELD_SILENCE_S`, `EMORI_BARGE_YIELD_MAX_S`, `EMORI_BARGE_YIELD_REARM_S`
+### `EMORI_BARGE_IN`, `EMORI_BARGE_GATE`, `EMORI_BARGE_BEAM_ENERGY`, `EMORI_BARGE_BEAM_FLAG_ENERGY`, `EMORI_BARGE_BEAM_DEG`, `EMORI_BARGE_DOA_DEG`, `EMORI_BARGE_FACE_S`, `EMORI_BARGE_FACE_REQUIRED`, `EMORI_BARGE_FACE_MOTION_S`, `EMORI_BARGE_FACE_REPLY_S`, `EMORI_BARGE_FACE_REPLY_MAX_S`, `EMORI_BARGE_SPEAKING_HOLD_S`, `EMORI_BARGE_REPLY_GAP_S`, `EMORI_BARGE_MOTION_HOLD_S`, `EMORI_BARGE_MOTION_FLAG_ENERGY`, `EMORI_HEAD_FAST_DPS`, `EMORI_BARGE_VOICE_VOLUME`, `EMORI_BARGE_STOP_SPAN_S`, `EMORI_BARGE_STOP_SPEECH_S`, `EMORI_BARGE_GAP_S`, `EMORI_BARGE_DUCK_HOLD_S`, `EMORI_BARGE_DUCK_READS`, `EMORI_BARGE_DUCK_VOLUME`, `EMORI_BARGE_ENERGY`, `EMORI_BARGE_SECTOR_DEG`, `EMORI_BARGE_STOP_GRACE_S`, `EMORI_BARGE_DUCK_NODE`, `EMORI_BARGE_VAD`, `EMORI_BARGE_VAD_THRESHOLD`, `EMORI_BARGE_VAD_FRAMES`, `EMORI_BARGE_VAD_WINDOW_S`, `EMORI_BARGE_VAD_BEFORE_S`, `EMORI_BARGE_VAD_AFTER_S`, `EMORI_BARGE_VAD_HOLD_S`, `EMORI_BARGE_VAD_ELSEWHERE_DEG`, `EMORI_BARGE_VAD_ELSEWHERE_S`, `EMORI_BARGE_VAD_ELSEWHERE_AHEAD_S`, `EMORI_BARGE_VAD_ELSEWHERE_BURSTS`, `EMORI_BARGE_SELFCHECK_GATED_S`, `EMORI_BARGE_VAD_MODEL`, `EMORI_BARGE_VAD_SOURCE`, `EMORI_BARGE_STYLE`, `EMORI_BARGE_YIELD_CONFIRM_S`, `EMORI_BARGE_YIELD_COMMIT_TOTAL_S`, `EMORI_BARGE_YIELD_SILENCE_S`, `EMORI_BARGE_YIELD_MAX_S`, `EMORI_BARGE_YIELD_REARM_S`, `EMORI_BARGE_YIELD_ACK_S`, `EMORI_BARGE_YIELD_DUCK`
 
 ```text
 Lets a person talk over the robot during a roleplay (hostapp/barge_in.py). The mic chip's own
@@ -1339,22 +1339,32 @@ long-polls and relays to the frame as emori_cmd yield_pause; the page fades the 
 and holds it, so no word of it is lost. With the robot silent the chip hears the person cleanly
 (bench: ~90 % of their speech frames, against ~10-20 % at full voice), so the hub decides within
 about a second, reading on as in a reply: speech heard for YIELD_CONFIRM_S after the page
-reported the pause commits (yield_commit: the reply is over and the learner has the turn);
-YIELD_SILENCE_S with none resumes (yield_resume: the page plays the reply on from the
-interrupted word: a "vale", a laugh, a cough); YIELD_MAX_S after the pause it commits if speech
-came in its last 0.4 s and resumes if not (at most 2.0, so the decision lands before the page's
-own resume at 2.5 s). Speech again within YIELD_REARM_S of a resume commits at once: a second
-interruption always gets the turn. While paused the robot keeps still, its head on the learner
+reported the pause, or YIELD_COMMIT_TOTAL_S of the learner's speech in all (the trigger's own
+run included, before the page has reported the pause too: on the robot the page took 0.4-0.8 s
+to, live 2026-12-15), commits (yield_commit: the reply is over and the learner has the turn);
+YIELD_SILENCE_S of heard silence resumes (yield_resume: the page plays the reply on from the
+interrupted word: a "vale", a laugh, a cough) -- a read made while the head moves fast hears
+only the chip's flag, so time the head moved is not silence; YIELD_MAX_S after the pause (plus
+the time the head moved, 2.4 s at most, so the decision lands before the page's own resume at
+3.0 s) it commits if speech came in its last 0.4 s and resumes if not. Speech again within
+YIELD_REARM_S of a resume commits at once: a second interruption always gets the turn, and the
+page is told both tries' speech (speech_ms), so its endpointer does not throw the turn away as
+too short. YIELD_DUCK=1 (the default) dips the voice to the duck level the moment the hub
+pauses, so the learner hears the robot give way while the page fades it out; it is back at full
+once the page reports the voice silent (or when the voice ends, after a commit). While paused the robot keeps still, its head on the learner
 (the reply's moves settle, no recorded move starts or plays on, the engagement lane waits), and
 reads taken then never count for the self-check. Only with a page whose caps report says
 yield: 1 (and barge: 1): any other page gets the dip. A page that does not report the pause
-within 0.6 s gets the dip for that interruption (the detector's own stop and release decide),
-and a commit the page does not answer within 0.6 s sends the barge verb as well. A pause the
+within YIELD_ACK_S (1.0 s) gets the dip for that interruption (the detector's own stop and
+release decide), and a commit the page does not answer within 1.5 s sends the barge verb as
+well. A pause the
 page could not make (intro, ending, re-prompt) ends the episode, and the next one waits for the
 robot's voice to rise again. Each episode is logged once as `[BARGE] yield episode N
-commit|resume|skip|end(speech|silence|max|rearm|duck-stop|gap|voice-ended|off|page-...|session)
-at= onset= first= quiet= gap= decided= speech= duck= face= reply= near_rate= onset_ms= at_ms=
-decided_ms= reads=` (at the pause's UTC time; onset is the learner's estimated start, the run's
+commit|resume|skip|end(speech|total|silence|max|rearm|duck-stop|gap|voice-ended|off|page-...|session)
+at= onset= first= quiet= gap= decided= speech= duck= face= reply= near_rate= deaf= carried=
+onset_ms= at_ms= decided_ms= reads=` (at the pause's UTC time; duck=1 when the fallback ducked;
+deaf: the seconds the head moved after the pause; carried: the speech of the try a re-armed
+commit followed; onset is the learner's estimated start, the run's
 first read moved back by how long the speech detector had heard them; first, quiet -- the
 page's "silent" report -- and decided in seconds from the pause; the same moments in epoch ms;
 reads as above). `/api/status` reports it under `barge_in.yield`.
@@ -1370,7 +1380,7 @@ reports it under `barge_in` (with `face_blocked`, `not_speech`, `no_speech_gate`
 the learner at 88-90 while a phone beside them read 102-126), 3 s, 1 (required), 6 s, 0.5 s, 1e5, 30 deg/s, voice 1.0, 0.9 s, 0.5 s of speech,
 0.5 s gaps, 2 reads, 0.6, 1e5, 60 deg, 3 s, emori_voice.output, silero, 0.5, 2 frames, 0.3 s,
 0.6 s hold, /opt/emori/models/silero_vad.onnx, the default source, style duck, yield: 0.35 s,
-0.5 s, 1.8 s, 4 s.
+0.4 s, 0.8 s, 2.0 s, 4 s, 1.0 s, 1 (dip at once).
 ```
 
 Shipped in `.env.example` as `#EMORI_BARGE_IN=on` (commented out: the code default applies; the tuning values commented out with their defaults).

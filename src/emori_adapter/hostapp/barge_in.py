@@ -83,8 +83,11 @@ silence and holds it. With the robot silent the chip hears the learner cleanly (
 ~90 % of their frames, against ~10-20 % at full voice), so the hub decides within about a
 second: ``commit`` (their speech went on: the reply is over and the learner has the turn) or
 ``resume`` (a backchannel, a cough: the page restarts the reply at the interrupted word).
-This needs a page whose caps report says ``yield: 1``. A page that does not report the pause
-within 0.6 s gets today's duck for that episode. See the yield section of BargeWatcher.
+This needs a page whose caps report says ``yield: 1``. yield_v2 (live test 2026-12-15): the
+voice dips the moment the hub pauses, the learner's speech counts from the trigger (not only
+after the page's "silent", which took 0.4-0.8 s on the robot), and time the head moved is not
+silence. A page that does not report the pause within yield_ack_s (1.0 s) gets today's duck
+for that episode. See the yield section of BargeWatcher.
 
 Everything here fails safe: no chip, no PipeWire node, a USB error -> no barge-in, the
 robot simply talks as it always has, and the voice volume is always restored. A duck
@@ -208,6 +211,10 @@ STYLE_YIELD = "yield"
 YIELD_STAGES = ("yield-paused", "yield-resumed", "yield-committed", "yield-skipped")
 _EVENTS_KEEP = 32                        # events the channel keeps for the page
 _YIELD_DECIDE_WAIT_S = 0.3               # max rule: how long past it a verdict may be awaited
+# The latest the max rule may decide, from the pause, however long the head moved (a read made
+# while the head moves hears nothing, so that time is added back): the decision and a late
+# verdict (0.3 s) must reach the page before its own 3.0 s backstop resumes the reply.
+YIELD_MAX_CAP_S = 2.4
 
 
 _BARGE_OFF_VALUES = frozenset({OFF, "0", "false", "no"})
@@ -442,12 +449,20 @@ class BargeConfig:
     # here: the speech gate judges a read 0.25-0.4 s after it), a second interruption right
     # after a resume always gets the turn.
     style: str = "duck"
+    # yield_v2 (live test 2026-12-15 17:39 UTC on robot 3: 3 of 7 interruptions resumed after
+    # 0.44-0.49 s of the learner's speech, because the robot's page took 0.4-0.8 s to say the
+    # voice was silent and only speech after that counted): the learner's speech counts from
+    # the trigger, silence must be heard (a read made while the head moves hears nothing),
+    # and the voice dips at once.
     yield_confirm_s: float = 0.35       # speech heard this long after the voice went silent: commit
-    yield_silence_s: float = 0.5        # no speech this long (and this long since silent): resume
-    yield_max_s: float = 1.8            # decided by now (from the pause), before the page's 2.5 s
+    yield_commit_total_s: float = 0.4   # ...or this much speech in all, the trigger's run included
+    yield_silence_s: float = 0.8        # no speech heard this long (and since silent): resume
+    yield_max_s: float = 2.0            # decided by now (from the pause), before the page's 3.0 s
     yield_rearm_s: float = 4.0          # a new trigger this soon after a resume commits at once
-    yield_ack_s: float = 0.6            # no "voice silent" from the page by now: today's duck
+    yield_ack_s: float = 1.0            # no "voice silent" from the page by now: today's duck
+    yield_commit_ack_s: float = 1.5     # no answer to a commit by now: today's barge verb as well
     yield_tail_s: float = 0.4           # the max rule: speech in its last 0.4 s commits
+    yield_duck_now: bool = True         # dip the voice the moment the pause is decided
 
     @classmethod
     def from_env(cls) -> "BargeConfig":
@@ -502,11 +517,16 @@ class BargeConfig:
                                          5.0, 120.0),
             style=_env_style(d.style),
             yield_confirm_s=_env_float("EMORI_BARGE_YIELD_CONFIRM_S", d.yield_confirm_s, 0.1, 1.5),
+            yield_commit_total_s=_env_float("EMORI_BARGE_YIELD_COMMIT_TOTAL_S",
+                                            d.yield_commit_total_s, 0.2, 3.0),
             yield_silence_s=_env_float("EMORI_BARGE_YIELD_SILENCE_S", d.yield_silence_s, 0.2, 1.5),
-            # At most 2.0 s: the decision (plus the 0.3 s a late verdict may take) must reach
-            # the page before its own backstop resumes the reply, 2.5 s after the pause.
-            yield_max_s=_env_float("EMORI_BARGE_YIELD_MAX_S", d.yield_max_s, 0.6, 2.0),
+            # At most 2.4 s: the decision (plus the 0.3 s a late verdict may take) must reach
+            # the page before its own backstop resumes the reply, 3.0 s after the pause.
+            yield_max_s=_env_float("EMORI_BARGE_YIELD_MAX_S", d.yield_max_s, 0.6, YIELD_MAX_CAP_S),
             yield_rearm_s=_env_float("EMORI_BARGE_YIELD_REARM_S", d.yield_rearm_s, 0.0, 15.0),
+            yield_ack_s=_env_float("EMORI_BARGE_YIELD_ACK_S", d.yield_ack_s, 0.3, 2.0),
+            yield_duck_now=(os.environ.get("EMORI_BARGE_YIELD_DUCK", "") or
+                            ("1" if d.yield_duck_now else "0")).strip() != "0",
         )._checked()
 
     def _checked(self) -> "BargeConfig":
@@ -1098,7 +1118,8 @@ class _YieldEpisode:
     state: str = "pausing"            # pausing -> paused | fallback (today's duck)
     quiet_at: Optional[float] = None  # the page said the voice is silent (yield-paused)
     gap: Optional[int] = None         # ...because it was between sentences (1) or faded (0)
-    ducked: bool = False              # the fallback ducked the voice
+    ducked: bool = False              # the voice is dipped for this episode (at once, or the fallback)
+    fell_back: bool = False           # the page did not say "silent" in time: today's duck
     late_ack: bool = False            # the page paused after the fallback had ducked
     first_after_quiet: Optional[float] = None
     ev_times: list = field(default_factory=list)
@@ -1106,6 +1127,12 @@ class _YieldEpisode:
     decision: str = ""
     reason: str = ""
     decided_at: Optional[float] = None
+    # yield_v2: time the speech gate could not hear (reads made while the head moved), since
+    # the later of the last speech and the voice going silent, and in all; the speech of the
+    # attempt this one re-arms (a trigger soon after a resume), for the page's endpointer.
+    deaf_s: float = 0.0
+    deaf_total_s: float = 0.0
+    carried_reads: int = 0
 
 
 @dataclass
@@ -1218,6 +1245,7 @@ class BargeWatcher:
         self._yield: Optional[_YieldEpisode] = None
         self._episodes = 0
         self._resumed_at: Optional[float] = None    # the last resume (the re-arm rule)
+        self._resumed_reads = 0                     # ...and the speech that episode heard
         self._last_commit: Optional[int] = None     # the episode of the last commit
         self._commit_wait: Optional[tuple] = None   # (episode, deadline): its answer is due
         self._commit_verb_for: Optional[int] = None  # the barge verb went after this commit
@@ -1263,10 +1291,13 @@ class BargeWatcher:
                     c.face_motion_window_s, c.motion_flag_energy, c.motion_hold_s, gate)
         if c.style == STYLE_YIELD:
             log.warning("[BARGE] style yield (with a page that says yield: 1): pause on the "
-                        "duck trigger, commit after %.2f s of speech once silent, resume after "
-                        "%.2f s without, decided by %.2f s, a trigger within %.1f s of a resume "
-                        "commits; no pause from the page in %.1f s: duck to %.2f as before",
-                        c.yield_confirm_s, c.yield_silence_s, c.yield_max_s, c.yield_rearm_s,
+                        "duck trigger%s, commit after %.2f s of speech once silent or %.2f s "
+                        "in all, resume after %.2f s heard without, decided by %.2f s (more "
+                        "while the head moved, %.1f s at most), a trigger within %.1f s of a "
+                        "resume commits; no pause from the page in %.1f s: duck to %.2f as "
+                        "before", " (the voice dips at once)" if c.yield_duck_now else "",
+                        c.yield_confirm_s, c.yield_commit_total_s, c.yield_silence_s,
+                        c.yield_max_s, max(c.yield_max_s, YIELD_MAX_CAP_S), c.yield_rearm_s,
                         c.yield_ack_s, self._duck_level())
 
     def set_body(self, hook: Optional[Callable[[str], Any]]) -> None:
@@ -1518,6 +1549,8 @@ class BargeWatcher:
         if self._yield is not None:
             ep = self._yield
             ep.decision, ep.reason, ep.decided_at = "end", "session", self._now
+            if ep.ducked:
+                self._restore()
             self._close_yield(ep)
         # Nothing of one session's barge-in reaches the next one's page.
         self.events.clear()
@@ -1714,15 +1747,19 @@ class BargeWatcher:
     # an EPISODE instead of a duck:
     #
     # * pausing: ``pause`` is published (or ``commit`` at once, within yield_rearm_s of the last
-    #   resume: a second interruption right after one always gets the turn) and the body is
-    #   frozen. The page fades the reply out and reports ``yield-paused``; with no report in
-    #   yield_ack_s the episode falls back to today's duck (fallback below).
+    #   resume: a second interruption right after one always gets the turn), the voice dips
+    #   (yield_duck_now) and the body is frozen. The page fades the reply out and reports
+    #   ``yield-paused`` (the dip comes back up then); with no report in yield_ack_s the
+    #   episode falls back to today's duck (fallback below). COMMIT already when the gated near
+    #   reads in all (the trigger's run included) reach yield_commit_total_s.
     # * paused (t_quiet = the report's arrival): the chip and the speech gate are read on as
     #   in a reply, each read out of the self-check. COMMIT when the gated near reads after
-    #   t_quiet span yield_confirm_s; RESUME when none came for yield_silence_s (since the last
-    #   one, and since t_quiet) and none is still waiting for its verdict; at yield_max_s after
-    #   the pause, COMMIT if any came in its last yield_tail_s, else RESUME (a verdict still due
-    #   for that moment is awaited _YIELD_DECIDE_WAIT_S at most).
+    #   t_quiet span yield_confirm_s, or in all reach yield_commit_total_s; RESUME when none
+    #   came for yield_silence_s of HEARD time (since the last one, and since t_quiet; reads
+    #   while the head moved are deaf, not silent) and none is still waiting for its verdict;
+    #   at yield_max_s after the pause (plus the deaf time, up to YIELD_MAX_CAP_S), COMMIT if
+    #   any came in its last yield_tail_s, else RESUME (a verdict still due for that moment is
+    #   awaited _YIELD_DECIDE_WAIT_S at most).
     # * fallback: the voice dips to the duck level and the detector's own rules decide, as in
     #   duck style: its stop is a commit (with today's barge verb too), its release a resume.
     #
@@ -1779,7 +1816,16 @@ class BargeWatcher:
         if self.detector.disabled and not was_disabled:
             self.counters.disabled_sessions += 1
         if not near:
+            if self.detector.moving:
+                # The head moved: this read could not have heard the learner -- it is not
+                # silence (live 2026-12-15: a reply resumed over 0.4 s of a deaf head).
+                tick = self.config.tick_s
+                if t >= ep.paused_at:
+                    ep.deaf_total_s += tick
+                if t >= (ep.last_ev if ep.quiet_at is None else max(ep.quiet_at, ep.last_ev)):
+                    ep.deaf_s += tick
             return None, t, raw
+        ep.deaf_s = 0.0
         ep.speech_reads += 1
         if len(ep.ev_times) < 2 * _EPISODE_MAX:
             ep.ev_times.append(t)
@@ -1805,9 +1851,17 @@ class BargeWatcher:
         self._yield = ep
         if self._resumed_at is not None and now - self._resumed_at <= c.yield_rearm_s:
             self.counters.rearm_commits += 1
+            # Their first try counts too, for the page's endpointer (it must not throw the
+            # turn away as too short).
+            ep.carried_reads = self._resumed_reads
             return self._yield_commit(ep, "rearm")
         self.counters.pauses += 1
         self._publish(PAUSE, ep)
+        if c.yield_duck_now:
+            # The voice dips at once: the learner hears the robot give way while the page,
+            # slow on the robot (0.4-0.8 s live), fades it out; and the gate hears them better.
+            self.ducker.duck(self._duck_level())
+            ep.ducked = True
         self._body_call(PAUSE)
         return PAUSE
 
@@ -1829,12 +1883,18 @@ class BargeWatcher:
 
     def _yield_confirm(self, ep: _YieldEpisode, face_age: Optional[float],
                        motion_age: Optional[float], reply_age: Optional[float]) -> Optional[str]:
-        """COMMIT once the learner's speech after the voice went silent spans yield_confirm_s."""
+        """COMMIT once the learner's speech after the voice went silent spans yield_confirm_s,
+        or once their speech in all -- the trigger's run included, before the page has said
+        the voice is silent too -- reaches yield_commit_total_s."""
 
-        if (ep.state == "paused" and ep.first_after_quiet is not None
-                and ep.last_ev - ep.first_after_quiet >= self.config.yield_confirm_s - 1e-9
-                and self.detector._face_ok(face_age, motion_age, reply_age)):
-            return self._yield_commit(ep, "speech")
+        c = self.config
+        if ep.state not in ("pausing", "paused"):
+            return None
+        after_quiet = (ep.state == "paused" and ep.first_after_quiet is not None
+                       and ep.last_ev - ep.first_after_quiet >= c.yield_confirm_s - 1e-9)
+        total = ep.speech_reads * c.tick_s >= c.yield_commit_total_s - 1e-9
+        if (after_quiet or total) and self.detector._face_ok(face_age, motion_age, reply_age):
+            return self._yield_commit(ep, "speech" if after_quiet else "total")
         return None
 
     def _yield_tick(self, now: float) -> Optional[str]:
@@ -1844,7 +1904,8 @@ class BargeWatcher:
         wait = self._commit_wait
         if wait is not None and now >= wait[1]:
             self._commit_wait = None
-            self._commit_fallback(wait[0], f"the page did not answer the commit in {c.yield_ack_s:.1f} s")
+            self._commit_fallback(wait[0], "the page did not answer the commit in "
+                                           f"{c.yield_commit_ack_s:.1f} s")
         ep = self._yield
         if ep is None:
             return None
@@ -1862,7 +1923,10 @@ class BargeWatcher:
         if decided is not None:
             return decided
         pending = self._held[0][0] if self._held else None    # a read still awaiting its verdict
-        end = ep.paused_at + c.yield_max_s
+        # Time the head moved is time nobody could hear: the max rule waits that much longer,
+        # up to YIELD_MAX_CAP_S (the page's backstop), and the silence must be HEARD silence.
+        end = ep.paused_at + max(c.yield_max_s,
+                                 min(c.yield_max_s + ep.deaf_total_s, YIELD_MAX_CAP_S))
         if now >= end:
             if (any(u >= end - c.yield_tail_s for u in ep.ev_times)
                     and self.detector._face_ok(face_age, motion_age, reply_age)):
@@ -1871,8 +1935,7 @@ class BargeWatcher:
                 return None
             return self._yield_resume(ep, "max")
         if (pending is None and ep.quiet_at is not None
-                and now - ep.quiet_at >= c.yield_silence_s
-                and now - ep.last_ev >= c.yield_silence_s):
+                and now - max(ep.quiet_at, ep.last_ev) - ep.deaf_s >= c.yield_silence_s):
             return self._yield_resume(ep, "silence")
         return None
 
@@ -1880,9 +1943,11 @@ class BargeWatcher:
         """No yield-paused in time: today's duck for this episode (never worse than before)."""
 
         ep.state = "fallback"
-        ep.ducked = True
+        ep.fell_back = True
         self.counters.fallback_ducks += 1
-        self.ducker.duck(self._duck_level())
+        if not ep.ducked:
+            self.ducker.duck(self._duck_level())
+        ep.ducked = True
         self._body_call(RESUME)
         log.warning("[BARGE] yield episode %d: the page did not say the voice is silent within "
                     "%.1f s: ducking to %.2f as before", ep.n, self.config.yield_ack_s,
@@ -1893,6 +1958,11 @@ class BargeWatcher:
         ep.decision, ep.reason, ep.decided_at = COMMIT, reason, now
         self.counters.commits += 1
         self._publish(COMMIT, ep)
+        if self.config.yield_duck_now and ep.state == "pausing" and not ep.ducked:
+            # Still sounding (a re-armed commit, or one before the page's "silent"): dip now;
+            # it comes back up when the voice has ended (_stopped_at below).
+            self.ducker.duck(self._duck_level())
+            ep.ducked = True
         # Today's stop: the reply is over, and the detector waits for the voice to end (a
         # fallback duck comes back up then, or after stop_grace_s).
         self.detector.end_run(stopped=True)
@@ -1905,7 +1975,7 @@ class BargeWatcher:
             self._commit_verb_for = ep.n
             self._send_stop()
         else:
-            self._commit_wait = (ep.n, now + self.config.yield_ack_s)
+            self._commit_wait = (ep.n, now + self.config.yield_commit_ack_s)
         self._close_yield(ep)
         return COMMIT
 
@@ -1918,6 +1988,7 @@ class BargeWatcher:
         if ep.ducked:
             self._restore()
         self._resumed_at = now
+        self._resumed_reads = ep.speech_reads + ep.carried_reads
         self._close_yield(ep)
         return RESUME
 
@@ -1942,7 +2013,7 @@ class BargeWatcher:
         self._log_yield(ep)
 
     def _publish(self, kind: str, ep: _YieldEpisode) -> None:
-        speech_ms = round(ep.speech_reads * self.config.tick_s * 1000.0)
+        speech_ms = round((ep.speech_reads + ep.carried_reads) * self.config.tick_s * 1000.0)
         self.counters.last = {"action": kind, "episode": ep.n, "speech_ms": speech_ms,
                               "near_rate": round(self.detector.near_rate, 3)}
         try:
@@ -1991,13 +2062,18 @@ class BargeWatcher:
                 return
             late = ep.state == "fallback"
             ep.state, ep.quiet_at = "paused", at
+            if at >= ep.last_ev:
+                ep.deaf_s = 0.0             # the silence is timed from here now
             ep.gap = _int_or_none(body.get("gap"))
             ep.first_after_quiet = min((u for u in ep.ev_times if u >= at), default=None)
-            if late:
-                # The page holds the reply after all: decide as paused, the voice back at full
-                # for when it resumes.
-                ep.late_ack = True
+            if ep.ducked:
+                # The voice is silent: back at full for when it resumes (the dip -- at once,
+                # or the fallback's -- has done its work).
+                ep.ducked = False
                 self._restore()
+            if late:
+                # The page holds the reply after all: decide as paused.
+                ep.late_ack = True
                 log.warning("[BARGE] yield episode %d: the page paused late (%.2f s after the "
                             "pause): deciding as paused", ep.n, at - ep.paused_at)
             self._body_call(PAUSE)
@@ -2023,6 +2099,7 @@ class BargeWatcher:
                 if ep.ducked:
                     self._restore()
                 self._resumed_at = at
+                self._resumed_reads = ep.speech_reads + ep.carried_reads
                 self._close_yield(ep)
             elif n is not None and n == self._last_commit:
                 # The page never heard our commit and went on talking: today's verb.
@@ -2052,11 +2129,12 @@ class BargeWatcher:
         decided = ep.decided_at if ep.decided_at is not None else self._now
         log.warning("[BARGE] yield episode %d %s(%s) at=%s onset=%s first=%s quiet=%s gap=%s "
                     "decided=%s speech=%.2f duck=%d face=%s reply=%s near_rate=%.3f "
-                    "onset_ms=%d at_ms=%d decided_ms=%d reads=%s",
+                    "deaf=%.2f carried=%.2f onset_ms=%d at_ms=%d decided_ms=%d reads=%s",
                     ep.n, ep.decision or "-", ep.reason or "-", self._wall(p), rel(ep.onset),
                     rel(ep.first_near), rel(ep.quiet_at), "-" if ep.gap is None else ep.gap,
-                    rel(decided), ep.speech_reads * self.config.tick_s, int(ep.ducked),
-                    self._face_age(), reply, self.detector.near_rate, self._wall_ms(ep.onset),
+                    rel(decided), ep.speech_reads * self.config.tick_s, int(ep.fell_back),
+                    self._face_age(), reply, self.detector.near_rate, ep.deaf_total_s,
+                    ep.carried_reads * self.config.tick_s, self._wall_ms(ep.onset),
                     self._wall_ms(p), self._wall_ms(decided), " ".join(parts) or "-")
 
     def _wall_ms(self, t: float) -> int:

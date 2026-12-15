@@ -145,9 +145,13 @@ def test_the_cap_outlasts_the_longest_yield_decision():
     # go while the hub is still deciding.
     from emori_adapter.hostapp.barge_in import BargeConfig
 
+    from emori_adapter.hostapp.barge_in import YIELD_MAX_CAP_S
+
     cfg = BargeConfig()
     assert RobotPlayer._BARGE_HOLD_MAX_S > 2.0 + 0.3
     assert RobotPlayer._BARGE_HOLD_MAX_S > cfg.yield_max_s + 0.3
+    # yield_v2: the max rule waits out a moving head, up to the cap
+    assert RobotPlayer._BARGE_HOLD_MAX_S > YIELD_MAX_CAP_S + 0.3
 
 
 # --- the driver ---------------------------------------------------------------------

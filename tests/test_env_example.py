@@ -271,6 +271,9 @@ def test_the_yield_barge_knobs_ship_commented_out_with_the_code_defaults():
         "EMORI_BARGE_YIELD_SILENCE_S": d.yield_silence_s,
         "EMORI_BARGE_YIELD_MAX_S": d.yield_max_s,
         "EMORI_BARGE_YIELD_REARM_S": d.yield_rearm_s,
+        "EMORI_BARGE_YIELD_COMMIT_TOTAL_S": d.yield_commit_total_s,
+        "EMORI_BARGE_YIELD_ACK_S": d.yield_ack_s,
+        "EMORI_BARGE_YIELD_DUCK": d.yield_duck_now,
     }
     assert text.index("#EMORI_BARGE_STOP_GRACE_S=") < text.index("#EMORI_BARGE_STYLE=")
     for name, default in shipped.items():
