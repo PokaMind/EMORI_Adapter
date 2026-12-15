@@ -1585,3 +1585,404 @@ def test_steps_beside_the_robot_during_the_learners_words_hold_the_stop_back():
     acts2 = [a for _t, a in _script(w2, chip2, 3.5, lambda t: _side(60.0) if 1.5 <= t < 1.56 else
                                     (_near() if 1.0 <= t < 3.0 else _quiet()))]
     assert STOP in acts2
+
+
+# --- yield_v1 (2026-12-15): pause, listen, then resume or commit ---------------------------
+
+from emori_adapter.hostapp.barge_in import (  # noqa: E402
+    COMMIT, PAUSE, RESUME, STYLE_DUCK, STYLE_YIELD, BargeEvents)
+
+_EVENT_KEYS = {"seq", "kind", "episode", "onset_ms", "at_ms", "speech_ms"}
+
+
+class _SimClock:
+    """The watcher's clock, set by the test to each tick's time (for the epoch ms stamps)."""
+
+    def __init__(self, t: float = 0.0):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _yield_watcher(caps=True, config=None, **kw):
+    clock = kw.pop("clock", _SimClock())
+    cfg = config or BargeConfig(vad_elsewhere_ahead_s=0.0, style=STYLE_YIELD)
+    w, state, chip, ducker = _watcher(config=cfg, clock=clock, **kw)
+    if caps:
+        w.on_page_stage("caps", {"stage": "caps", "endAck": 1, "reprompt": 1, "barge": 1,
+                                 "yield": 1})
+    body: list[str] = []
+    w.set_body(body.append)
+    return w, state, chip, ducker, clock, body
+
+
+def _yticks(w, clock, start, n, step=0.055):
+    actions, t = [], start
+    for _ in range(n):
+        clock.t = t
+        actions.append(w.tick(t))
+        t += step
+    return actions, t
+
+
+def _page(w, clock, t, stage, **fields):
+    clock.t = t
+    w.on_page_stage(stage, {"type": "pokamind_emori_dbg", "stage": stage, **fields})
+
+
+def _kinds(w):
+    return [(e["kind"], e["episode"]) for e in w.events.since(0)[1]]
+
+
+def _pause(w, state, chip, clock):
+    """Robot talking, two near reads -> the pause (at t = 0.22). Returns the next tick time."""
+
+    _, t = _yticks(w, clock, 0.0, 3)
+    chip.reading = _near()
+    actions, t = _yticks(w, clock, t, 2)
+    assert actions[-1] == PAUSE and _kinds(w) == [("pause", 1)]
+    return t
+
+
+def test_yield_pauses_and_commits_when_the_learner_goes_on_talking():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    assert body == ["pause"]
+    assert not any(e.startswith("duck") for e in ducker.events)    # no dip: a pause
+    _page(w, clock, t + 0.01, "yield-paused", episode=1, gap=0, pos_ms=2310)
+    state.voice = False                     # the page faded the reply out
+    actions, t = _yticks(w, clock, t, 14)
+    assert COMMIT in actions
+    assert _kinds(w) == [("pause", 1), ("commit", 1)]
+    assert w.detector.state == BargeDetector.STOPPED                   # today's stop
+    assert body == ["pause", "end"]
+    assert state.stops == 0                 # the commit went on the event channel ...
+    _page(w, clock, t, "yield-committed", episode=1, heard_chars=40, onset_chars=31,
+          preroll_ms=812)
+    _yticks(w, clock, t, 20)
+    assert state.stops == 0                 # ... and the page answered: no barge verb
+    st = w.status()
+    assert st["yield"]["pauses"] == 1 and st["yield"]["commits"] == 1 and st["stops"] == 0
+
+
+def test_the_commit_needs_confirm_s_of_speech_after_the_voice_went_silent():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    quiet_at = t + 0.01
+    _page(w, clock, quiet_at, "yield-paused", episode=1, gap=0, pos_ms=900)
+    out, t2 = [], t
+    while not out or out[-1][1] != COMMIT:
+        clock.t = t2
+        out.append((t2, w.tick(t2)))
+        t2 += 0.055
+    first_after = min(tt for tt, _a in out if tt >= quiet_at)
+    assert out[-1][0] - first_after == pytest.approx(0.385, abs=0.001)   # 0.35 s, read by read
+
+
+def test_yield_resumes_after_a_backchannel_and_listens_again():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    chip.reading = _quiet()                 # "mm-hmm": over
+    quiet_at = t + 0.02
+    _page(w, clock, quiet_at, "yield-paused", episode=1, gap=0, pos_ms=1500)
+    state.voice = False
+    out = []
+    while not out or out[-1][1] != RESUME:
+        clock.t = t
+        out.append((t, w.tick(t)))
+        t += 0.055
+        assert t < 3.0
+    resumed_at = out[-1][0]
+    assert resumed_at - quiet_at >= 0.5 and resumed_at - quiet_at < 0.5 + 0.06
+    assert _kinds(w) == [("pause", 1), ("resume", 1)]
+    assert w.detector.state == BargeDetector.LISTEN                     # never deaf
+    assert body == ["pause", "end"]
+    assert not any(e.startswith("duck") for e in ducker.events) and state.stops == 0
+    events = w.events.since(0)[1]
+    assert all(set(e) == _EVENT_KEYS for e in events)
+    assert all(isinstance(e[k], int) for e in events for k in _EVENT_KEYS - {"kind"})
+
+
+def test_a_second_interruption_right_after_a_resume_commits_at_once():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    chip.reading = _quiet()
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=1500)
+    actions, t = _yticks(w, clock, t, 12)
+    assert RESUME in actions
+    state.voice = True                      # the reply goes on ...
+    _, t = _yticks(w, clock, t, 10)
+    chip.reading = _near()                  # ... and the learner starts again, 1 s later
+    actions, t = _yticks(w, clock, t, 3)
+    assert COMMIT in actions and PAUSE not in actions
+    assert _kinds(w) == [("pause", 1), ("resume", 1), ("commit", 2)]
+    assert w.counters.rearm_commits == 1
+    # ...but not after yield_rearm_s: a new reply, a new pause
+    w2, state2, chip2, _d, clock2, _b = _yield_watcher()
+    t = _pause(w2, state2, chip2, clock2)
+    chip2.reading = _quiet()
+    _page(w2, clock2, t, "yield-paused", episode=1, gap=0, pos_ms=1500)
+    _, t = _yticks(w2, clock2, t, 12 + int(4.2 / 0.055))
+    chip2.reading = _near()
+    actions, t = _yticks(w2, clock2, t, 3)
+    assert PAUSE in actions and _kinds(w2)[-1] == ("pause", 2)
+
+
+def test_no_pause_from_the_page_falls_back_to_todays_duck_then_stop():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    actions, t = _yticks(w, clock, t, 11)   # 0.6 s and no yield-paused
+    assert "duck 0.6" in ducker.events and w.counters.fallback_ducks == 1
+    assert body == ["pause", "end"]         # the voice still plays: the body moves with it
+    actions, t = _yticks(w, clock, t, 12)
+    assert COMMIT in actions                # today's stop rule decided it
+    assert _kinds(w) == [("pause", 1), ("commit", 1)]
+    assert state.stops == 1                 # ...and today's verb went too
+    state.voice = False
+    chip.reading = _quiet()
+    _yticks(w, clock, t, 3)
+    assert ducker.events[-1] == "restore"   # the duck comes back up when the voice ends
+
+
+def test_a_fallback_duck_that_hears_nothing_more_resumes_and_restores():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    chip.reading = _quiet()
+    actions, t = _yticks(w, clock, t, 30)
+    assert RESUME in actions and "duck 0.6" in ducker.events
+    assert ducker.events[-1] == "restore" and not ducker.ducked
+    assert _kinds(w) == [("pause", 1), ("resume", 1)]
+    assert w.detector.state == BargeDetector.LISTEN
+
+
+def test_a_late_pause_from_the_page_is_decided_as_paused_at_full_volume():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    chip.reading = _quiet()
+    _, t = _yticks(w, clock, t, 12)         # fallback ducked
+    assert ducker.ducked
+    _page(w, clock, t, "yield-paused", episode=1, gap=1, pos_ms=0)
+    actions, t = _yticks(w, clock, t, 12)
+    assert not ducker.ducked and RESUME in actions
+    assert body == ["pause", "end", "pause", "end"]
+
+
+def test_a_skipped_pause_ends_the_episode_and_waits_for_the_voice_to_rise_again():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    _page(w, clock, t, "yield-skipped", episode=1, why="intro")
+    actions, t = _yticks(w, clock, t, 20)   # the learner talks on over the intro
+    assert PAUSE not in actions and COMMIT not in actions
+    assert w.detector.state != BargeDetector.STOPPED                    # listening, not deaf
+    assert w.counters.yield_skips == 1 and body == ["pause", "end"]
+    state.voice = False                     # the intro's sentence ends ...
+    _, t = _yticks(w, clock, t, 2)
+    state.voice = True                      # ... the next one starts
+    actions, t = _yticks(w, clock, t, 3)
+    assert PAUSE in actions and _kinds(w)[-1] == ("pause", 2)
+
+
+def test_reads_while_paused_stay_out_of_the_self_check():
+    w, state, chip, ducker, clock, body = _yield_watcher(
+        config=BargeConfig(vad_elsewhere_ahead_s=0.0, style=STYLE_YIELD, yield_confirm_s=1.5,
+                           yield_max_s=2.0))
+    t = _pause(w, state, chip, clock)
+    before = (w.detector._speech_s, w.detector._near_s)
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=700)
+    state.voice = True                      # even with the link still reporting the voice
+    _, t = _yticks(w, clock, t, 20)
+    assert (w.detector._speech_s, w.detector._near_s) == before
+    assert not w.detector.disabled
+
+
+def test_the_paused_reply_is_still_read_after_the_voice_has_gone_quiet():
+    w, state, chip, ducker, clock, body = _yield_watcher(
+        config=BargeConfig(vad_elsewhere_ahead_s=0.0, style=STYLE_YIELD, yield_confirm_s=1.5,
+                           yield_silence_s=1.5, yield_max_s=2.0))
+    t = _pause(w, state, chip, clock)
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=700)
+    state.voice = False
+    chip.reading = _quiet()
+    reads = chip.reads
+    _, t = _yticks(w, clock, t, int(1.9 / 0.055))   # past speaking_hold_s (1.6 s)
+    assert chip.reads - reads >= int(1.9 / 0.055) - 1
+
+
+def test_the_max_rule_commits_on_late_speech_and_resumes_on_none():
+    cfg = BargeConfig(vad_elsewhere_ahead_s=0.0, style=STYLE_YIELD, yield_confirm_s=1.5,
+                      yield_silence_s=1.5, yield_max_s=1.0)
+    w, state, chip, ducker, clock, body = _yield_watcher(config=cfg)
+    t = _pause(w, state, chip, clock)
+    paused_at = t - 0.055
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=700)
+    chip.reading = _quiet()
+    _, t = _yticks(w, clock, t, 9)          # ~0.5 s of silence
+    chip.reading = _near()                  # then speech, inside the last 0.4 s
+    out = []
+    while COMMIT not in [a for _t, a in out]:
+        clock.t = t
+        out.append((t, w.tick(t)))
+        t += 0.055
+        assert t < 2.0
+    assert out[-1][0] >= paused_at + 1.0 and w.events.since(0)[1][-1]["kind"] == "commit"
+    w2, state2, chip2, _d, clock2, _b = _yield_watcher(config=cfg)
+    t = _pause(w2, state2, chip2, clock2)
+    _page(w2, clock2, t, "yield-paused", episode=1, gap=0, pos_ms=700)
+    chip2.reading = _quiet()
+    actions, t = _yticks(w2, clock2, t, 20)
+    assert RESUME in actions and _kinds(w2) == [("pause", 1), ("resume", 1)]
+
+
+def test_yield_stamps_the_decision_time_and_the_onset_of_the_run():
+    # The speech gate's verdict comes ~0.3 s after a read: the pause is decided then, and its
+    # at_ms says so; onset_ms is the run's first near read.
+    vad = _Timeline([(1.0, 1.4)])
+    clock = _SimClock()
+    w, state, chip, ducker, _c, body = _yield_watcher(vad=vad, clock=clock)
+    t, decided = 0.0, None
+    while decided is None and t < 2.0:
+        clock.t = t
+        chip.reading = _near() if 1.0 <= t < 1.4 else _quiet()
+        if w.tick(t) == PAUSE:
+            decided = t
+        t += 0.055
+    pause = w.events.since(0)[1][0]
+    first_near = min(1.0 + k * 0.055 for k in range(20) if 1.0 + k * 0.055 >= 1.0 - 1e-9)
+    assert decided - first_near > 0.2
+    assert pause["at_ms"] - pause["onset_ms"] == pytest.approx((decided - 1.045) * 1000, abs=60)
+
+
+def test_the_onset_moves_back_by_the_speech_detectors_lead():
+    class _Lead(_Speech):
+        def speech_lead(self, t, **kw):
+            return 0.25
+
+    w, state, chip, ducker, clock, body = _yield_watcher(vad=_Lead())
+    _pause(w, state, chip, clock)
+    pause = w.events.since(0)[1][0]
+    # first near read at 0.165, decided at 0.22: onset = 0.165 - 0.25
+    assert pause["at_ms"] - pause["onset_ms"] == pytest.approx((0.22 - (0.165 - 0.25)) * 1000,
+                                                               abs=2)
+
+
+def test_a_commit_the_page_never_answers_sends_todays_barge_verb_once():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=1000)
+    actions, t = _yticks(w, clock, t, 14)
+    assert COMMIT in actions and state.stops == 0
+    _yticks(w, clock, t, 12)                # 0.6 s, no yield-committed
+    assert state.stops == 1 and w.counters.commit_fallbacks == 1
+    _page(w, clock, t + 1, "yield-resumed", episode=1, from_ms=900, rewind_ms=120,
+          why="timeout")
+    _yticks(w, clock, t + 1, 2)
+    assert state.stops == 1                 # once
+
+
+def test_the_pages_own_timeout_after_an_unheard_commit_sends_the_verb():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=1000)
+    actions, t = _yticks(w, clock, t, 14)
+    assert COMMIT in actions
+    _page(w, clock, t, "yield-resumed", episode=1, from_ms=900, rewind_ms=120, why="timeout")
+    _yticks(w, clock, t, 1)
+    assert state.stops == 1 and w.counters.page_timeouts == 1
+
+
+def test_style_duck_and_a_page_without_yield_stay_todays_duck():
+    for cfg, caps in ((BargeConfig(vad_elsewhere_ahead_s=0.0), True),
+                      (BargeConfig(vad_elsewhere_ahead_s=0.0, style=STYLE_YIELD), False)):
+        w, state, chip, ducker, clock, body = _yield_watcher(config=cfg, caps=caps)
+        _, t = _yticks(w, clock, 0.0, 3)
+        chip.reading = _near()
+        actions, t = _yticks(w, clock, t, 20)
+        assert DUCK in actions and STOP in actions
+        assert PAUSE not in actions and COMMIT not in actions
+        assert state.stops == 1 and "duck 0.6" in ducker.events
+        assert w.events.seq == 0 and body == []
+    assert BargeConfig().style == STYLE_DUCK
+
+
+def test_observe_mode_never_yields():
+    w, state, chip, ducker, clock, body = _yield_watcher(mode=OBSERVE)
+    chip.reading = _near()
+    actions, _ = _yticks(w, clock, 0.0, 20)
+    assert DUCK in actions and w.events.seq == 0 and ducker.events == []
+
+
+def test_session_end_clears_the_events_and_keeps_counting():
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    assert w.events.seq == 1
+    state.live = False
+    _yticks(w, clock, t, 1)
+    assert w.events.since(0) == (1, []) and body == ["pause", "end"]
+    assert w.status()["yield"]["episode"] is None
+    state.live = True
+    chip.reading = _quiet()
+    _, t = _yticks(w, clock, t + 1, 3)
+    w.on_page_stage("caps", {"stage": "caps", "barge": 1, "yield": 1})
+    chip.reading = _near()
+    _yticks(w, clock, t, 2)
+    assert [e["seq"] for e in w.events.since(0)[1]] == [2]
+
+
+def test_yield_logs_one_line_per_episode(caplog):
+    caplog.set_level(logging.WARNING, logger="emori.hostapp.barge_in")
+    w, state, chip, ducker, clock, body = _yield_watcher()
+    t = _pause(w, state, chip, clock)
+    chip.reading = _quiet()
+    _page(w, clock, t, "yield-paused", episode=1, gap=0, pos_ms=1500)
+    _yticks(w, clock, t, 14)
+    lines = [r.getMessage() for r in caplog.records if "yield episode" in r.getMessage()]
+    assert len(lines) == 1
+    line = lines[0]
+    assert line.startswith("[BARGE] yield episode 1 resume(silence) at=")
+    for key in ("onset=", "first=", "quiet=+0.0", "gap=0", "decided=+0.", "onset_ms=",
+                "at_ms=", "decided_ms=", "reads="):
+        assert key in line
+    assert "/500/0/90/32/1/0/1 " in line     # the near reads, as in the duck episodes
+
+
+def test_yield_env_names(monkeypatch):
+    monkeypatch.setenv("EMORI_BARGE_STYLE", " Yield ")
+    monkeypatch.setenv("EMORI_BARGE_YIELD_CONFIRM_S", "0.4")
+    monkeypatch.setenv("EMORI_BARGE_YIELD_SILENCE_S", "0.6")
+    monkeypatch.setenv("EMORI_BARGE_YIELD_MAX_S", "1.5")
+    monkeypatch.setenv("EMORI_BARGE_YIELD_REARM_S", "3")
+    c = BargeConfig.from_env()
+    assert (c.style, c.yield_confirm_s, c.yield_silence_s, c.yield_max_s, c.yield_rearm_s) == (
+        STYLE_YIELD, 0.4, 0.6, 1.5, 3.0)
+    monkeypatch.setenv("EMORI_BARGE_STYLE", "pause")
+    monkeypatch.setenv("EMORI_BARGE_YIELD_MAX_S", "2.4")    # past the page's own 2.5 s backstop
+    c = BargeConfig.from_env()
+    assert c.style == STYLE_DUCK and c.yield_max_s == 1.8
+
+
+def test_the_event_ring_keeps_the_last_32_and_counts_on():
+    ev = BargeEvents()
+    for k in range(40):
+        ev.publish("pause", episode=k, onset_ms=1000 + k, at_ms=2000 + k, speech_ms=55)
+    seq, events = ev.since(0)
+    assert seq == 40 and [e["seq"] for e in events] == list(range(9, 41))
+    assert ev.since(38)[1][0]["seq"] == 39 and ev.since(40) == (40, [])
+    # a cursor from before a hub restart (past the latest seq) counts as 0
+    assert len(ev.since(99)[1]) == 32
+    ev.clear()
+    assert ev.since(0) == (40, [])
+    assert ev.publish("commit", episode=3, onset_ms=1, at_ms=2)["seq"] == 41
+
+
+def test_the_event_ring_wakes_a_waiter_at_once():
+    ev = BargeEvents()
+    woke: list[float] = []
+    ev.add_waiter(lambda: woke.append(time.monotonic()))
+    threading.Timer(0.1, lambda: ev.publish("pause", episode=1, onset_ms=1, at_ms=2)).start()
+    t0 = time.monotonic()
+    seq, events = ev.wait(0, 5.0)
+    assert seq == 1 and events[0]["kind"] == "pause" and time.monotonic() - t0 < 2.0
+    assert woke
+    t0 = time.monotonic()
+    assert ev.wait(1, 0.05) == (1, []) and time.monotonic() - t0 >= 0.04
