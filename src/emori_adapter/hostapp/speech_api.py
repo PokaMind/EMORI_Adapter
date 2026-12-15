@@ -97,6 +97,10 @@ _DEBUG_SLUG_KEYS = frozenset({
     # fields (episode, gap, pos_ms, from_ms, rewind_ms, heard_chars, onset_chars,
     # preroll_ms, n) are numbers, which pass for any key.
     "why",
+    # yield_v2's yield-committed / yield-seed-late say how the pre-roll seed went in one
+    # word ('ok', 'no-ring', 'gate', 'no-from', 'dump-timeout', 'refused',
+    # 'answer-timeout', 'error'); seed_wait_ms and guardMs are numbers.
+    "seed_why",
 })
 # The relayed page stages each hub callback gets (mount's on_reprompt_stage and
 # on_barge_stage). reprompt-end: the spoken re-prompt finished (the watchdog's minimum gap

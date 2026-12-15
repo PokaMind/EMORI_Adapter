@@ -198,6 +198,19 @@ def test_the_journal_keeps_the_yield_fields_and_never_prose():
     assert "why" not in speech_api.journal_safe_debug({"why": "because I said so"})
 
 
+def test_the_journal_keeps_the_seed_outcome_word_and_never_prose():
+    # yield_v2 (live 2026-12-15: preroll_ms was 0 with no reason): the page says why.
+    safe = speech_api.journal_safe_debug({
+        "type": "pokamind_emori_dbg", "stage": "yield-committed", "episode": 5,
+        "heard_chars": 175, "onset_chars": 161, "preroll_ms": 0, "seed_why": "answer-timeout",
+        "seed_wait_ms": 2501})
+    assert safe["seed_why"] == "answer-timeout" and safe["seed_wait_ms"] == 2501
+    late = speech_api.journal_safe_debug({"stage": "yield-seed-late", "seed_why": "ok",
+                                          "preroll_ms": 1180})
+    assert late == {"stage": "yield-seed-late", "seed_why": "ok", "preroll_ms": 1180}
+    assert "seed_why" not in speech_api.journal_safe_debug({"seed_why": "the mic said hello"})
+
+
 def test_mount_hands_the_driver_body_hook_to_the_barge_watcher():
     calls = []
 
