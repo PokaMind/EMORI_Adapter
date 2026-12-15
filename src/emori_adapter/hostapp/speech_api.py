@@ -100,8 +100,10 @@ _DEBUG_SLUG_KEYS = frozenset({
 })
 # The relayed page stages each hub callback gets (mount's on_reprompt_stage and
 # on_barge_stage). reprompt-end: the spoken re-prompt finished (the watchdog's minimum gap
-# before the next one); yield-*: hostapp/barge_in.py's yield style (yield_v1).
-_REPROMPT_STAGES = ("reprompt-start", "reprompt-skipped", "reprompt-failed", "reprompt-end")
+# before the next one); reprompt-spoken is the same moment from a page that predates it;
+# yield-*: hostapp/barge_in.py's yield style (yield_v1).
+_REPROMPT_STAGES = ("reprompt-start", "reprompt-skipped", "reprompt-failed", "reprompt-end",
+                    "reprompt-spoken")
 _BARGE_STAGES = ("caps", "barge-cut", "barge-skipped",
                  "yield-paused", "yield-resumed", "yield-committed", "yield-skipped")
 # GET /api/barge/events waits at most this long for an event (the shell asks again at once).
@@ -788,7 +790,8 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
                 pass
         # The iframe's spoken re-prompt lifecycle (emori_cmd:reprompt): 'reprompt-start'
         # means its mic is already hard-muted, so the robot may move without its servo
-        # noise landing on an open microphone; skipped/failed means no voice is coming.
+        # noise landing on an open microphone; skipped/failed means no voice is coming;
+        # reprompt-end (reprompt-spoken on older pages) means the line has finished.
         stage = str(body.get("stage", ""))
         if (callable(on_reprompt_stage) and body.get("type") == "pokamind_emori_dbg"
                 and stage in _REPROMPT_STAGES):

@@ -22,6 +22,7 @@ Legal transitions (the clock lives ONLY in OPEN):
     IDLE/SUBMITTED/TIMED_OUT --on_armed--> ARMED          (no clock; timer-inert)
     ARMED/IDLE               --on_user_speaking--> OPEN    (starts _opened_at)
     OPEN                     --on_activity--> OPEN         (refreshes the quiet clock)
+    OPEN                     --on_reprompt_stage--> OPEN    (the spoken line: blank, gap)
     OPEN                     --on_turn_rejected--> OPEN     (bounded second chance)
     OPEN                     --on_submitted--> SUBMITTED    (clears clock)
     OPEN                     --due() ceiling--> TIMED_OUT   (one-shot force_end)
@@ -64,6 +65,14 @@ class ConversationWatchdog:
     not, the ceiling dominates and force_end fires WITHOUT a reprompt (fail-safe).
     """
 
+    # A spoken re-prompt is heard from the page's reprompt-start to its reprompt-end
+    # (on_reprompt_stage). How long it is taken to last when the end never comes (a page
+    # that predates reprompt-end, a lost post): a conservative guess at one short line
+    # (2026-12-15: 3.3 s).
+    PROMPT_PLAY_EST_S = 4.0
+    # Sound just after the line is still the robot's (the room's tail, the mic reopening).
+    PROMPT_TAIL_S = 0.5
+
     def __init__(
         self,
         *,
@@ -92,7 +101,9 @@ class ConversationWatchdog:
         self.first_reprompt_s = (reprompt_after_s if first_reprompt_s is None
                                  else first_reprompt_s)
         # Re-prompts per QUIET STRETCH (activity starts a new stretch), the k-th one at
-        # reprompt_at + (k-1) * reprompt_every_s; and a cap per OPEN window (0 = none).
+        # reprompt_at + (k-1) * reprompt_every_s and never sooner than reprompt_every_s
+        # after the last spoken one ended (_prompt_gap_ok); and a cap per OPEN window
+        # (0 = none).
         self.max_reprompts = max(0, int(max_reprompts))
         self.max_reprompts_per_turn = max(0, int(max_reprompts_per_turn))
         self.reprompt_every_s = max(0.1, float(reprompt_every_s))
@@ -128,6 +139,9 @@ class ConversationWatchdog:
         self._rejects = 0
         self._activity = 0
         self._blank_until: Optional[float] = None
+        # When this window's last spoken re-prompt started and ended (on_reprompt_stage).
+        self._prompt_started_at: Optional[float] = None
+        self._prompt_ended_at: Optional[float] = None
         self._submitted = 0
         self.last_end_kind = ""
         # Private lock: guards the full read-modify-write of every public method so
@@ -154,6 +168,8 @@ class ConversationWatchdog:
         self._rejects = 0
         self._activity = 0
         self._blank_until = None
+        self._prompt_started_at = None
+        self._prompt_ended_at = None
 
     def on_session_start(self, *, now: float) -> None:
         """A new learner: back to IDLE, and the next turn is a FIRST turn again."""
@@ -225,6 +241,55 @@ class ConversationWatchdog:
             self._last_activity_at = now
             self._stretch_reprompts = 0
 
+    def on_reprompt_stage(self, stage: str, *, now: float) -> None:
+        """The page's spoken re-prompt lifecycle, relayed from the session page.
+
+        ``reprompt-start``: the line is on the speaker; ``reprompt-end`` (or the older
+        ``reprompt-spoken``): it finished; ``reprompt-failed`` after a start: it stopped.
+        A ``reprompt-skipped`` line was never heard and changes nothing. The line and its
+        tail are the robot's own sound (the self-noise blank, when there is one, covers
+        them), and a later re-prompt waits ``reprompt_every_s`` after the line ended
+        (:meth:`_prompt_gap_ok`). Ignored outside OPEN.
+        """
+        with self._lock:
+            if self.state is not TurnState.OPEN:
+                return
+            if stage == "reprompt-start":
+                self._prompt_started_at = now
+                self._prompt_ended_at = None
+                self._blank_to(now + max(self.self_noise_s, self.PROMPT_PLAY_EST_S))
+            elif stage in ("reprompt-end", "reprompt-spoken") or (
+                    stage == "reprompt-failed" and self._prompt_playing()):
+                self._prompt_ended_at = now
+                self._blank_to(now + self.PROMPT_TAIL_S)
+
+    def _prompt_playing(self) -> bool:
+        started, ended = self._prompt_started_at, self._prompt_ended_at
+        return started is not None and (ended is None or ended < started)
+
+    def _blank_to(self, until: float) -> None:
+        """Extend the self-noise blank (never shorten it; off while self_noise_s is 0)."""
+        if self.self_noise_s > 0 and (self._blank_until is None or until > self._blank_until):
+            self._blank_until = until
+
+    def _prompt_gap_ok(self, now: float) -> bool:
+        """A later re-prompt waits ``reprompt_every_s`` after the last one was heard to end.
+
+        The k-th re-prompt is scheduled from the learner's last activity, which a line
+        that took seconds to start does not move: on 2026-12-15 the first one started
+        ~5 s after it was due and played 3.3 s, and the second followed 2.38 s after it
+        ended. With no end reported, the start plus PROMPT_PLAY_EST_S stands in for it;
+        with no line heard in this window (the first re-prompt), nothing waits.
+        """
+        started, ended = self._prompt_started_at, self._prompt_ended_at
+        if ended is not None and (started is None or ended >= started):
+            anchor = ended
+        elif started is not None:
+            anchor = started + self.PROMPT_PLAY_EST_S
+        else:
+            return True
+        return now - anchor >= self.reprompt_every_s
+
     def _time_out(self, kind: str) -> str:
         self.state = TurnState.TIMED_OUT      # terminal: subsequent due() -> None
         self.last_end_kind = kind
@@ -267,7 +332,8 @@ class ConversationWatchdog:
             if (self._stretch_reprompts < self.max_reprompts
                     and (self.max_reprompts_per_turn <= 0
                          or self._turn_reprompts < self.max_reprompts_per_turn)
-                    and quiet >= reprompt_at + self._stretch_reprompts * self.reprompt_every_s):
+                    and quiet >= reprompt_at + self._stretch_reprompts * self.reprompt_every_s
+                    and self._prompt_gap_ok(now)):
                 self._stretch_reprompts += 1
                 self._turn_reprompts += 1
                 if self.self_noise_s > 0:

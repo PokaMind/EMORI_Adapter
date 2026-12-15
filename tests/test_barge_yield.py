@@ -174,6 +174,7 @@ def test_the_yield_and_reprompt_reports_reach_their_callbacks():
          "preroll_ms": 812},
         {"stage": "yield-skipped", "episode": 5, "why": "intro"},
         {"stage": "reprompt-start"}, {"stage": "reprompt-end", "n": 1},
+        {"stage": "reprompt-spoken", "lang": "ca"},       # a page from before reprompt-end
         {"stage": "yield-other"}, {"stage": "vad"},
     ]
     for body in reports:
@@ -182,7 +183,7 @@ def test_the_yield_and_reprompt_reports_reach_their_callbacks():
     assert [s for s, _b in ring.seen] == ["yield-paused", "yield-resumed", "yield-committed",
                                           "yield-skipped"]
     assert ring.seen[0][1]["pos_ms"] == 2310 and ring.seen[3][1]["why"] == "intro"
-    assert reprompts == ["reprompt-start", "reprompt-end"]
+    assert reprompts == ["reprompt-start", "reprompt-end", "reprompt-spoken"]
 
 
 def test_the_journal_keeps_the_yield_fields_and_never_prose():

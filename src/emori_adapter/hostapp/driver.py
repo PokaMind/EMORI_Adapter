@@ -3776,7 +3776,25 @@ class WatchdogTicker:
         self.driver.submit_legacy_motion(R.reprompt_gesture(reason="watchdog: re-prompt"))
 
     def on_reprompt_stage(self, stage: str) -> None:
-        """/api/emori-debug relayed the iframe's spoken re-prompt lifecycle."""
+        """/api/emori-debug relayed the iframe's spoken re-prompt lifecycle.
+
+        The watchdog hears every stage first (the line's own blank, and the gap before a
+        later re-prompt). The first start, skip or failure after a spoken re-prompt fires
+        its gesture; the line's end (``reprompt-end``, or the older ``reprompt-spoken``)
+        is counted and never moves the robot: a gesture still waiting is too late by then.
+        """
+        tell = getattr(getattr(self.driver, "watchdog", None), "on_reprompt_stage", None)
+        if callable(tell):
+            try:
+                tell(stage, now=time.monotonic())
+            except Exception:  # noqa: BLE001 - the gap is advisory; the gesture still runs
+                log.debug("watchdog re-prompt stage failed", exc_info=True)
+        if stage in ("reprompt-end", "reprompt-spoken"):
+            with self._gesture_lock:
+                self._gesture_due_at = None
+            with self.driver._lock:
+                self.driver.counters["reprompt_" + stage.replace("reprompt-", "")] += 1
+            return
         with self._gesture_lock:
             if self._gesture_due_at is None:
                 return
