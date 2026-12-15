@@ -92,7 +92,20 @@ _STT_TIMEOUT_S = 20.0
 _DEBUG_SLUG_KEYS = frozenset({
     "type", "code", "constraint", "cam", "pass", "stage", "state", "phase",
     "mode", "event", "reason", "lang", "engine", "model", "ctxState",
+    # yield_v1's reports say why the page resumed or skipped a pause in one word
+    # ('hub', 'timeout', 'intro', 'ending', 'reprompt', 'idle', 'nocaps'); their other
+    # fields (episode, gap, pos_ms, from_ms, rewind_ms, heard_chars, onset_chars,
+    # preroll_ms, n) are numbers, which pass for any key.
+    "why",
 })
+# The relayed page stages each hub callback gets (mount's on_reprompt_stage and
+# on_barge_stage). reprompt-end: the spoken re-prompt finished (the watchdog's minimum gap
+# before the next one); yield-*: hostapp/barge_in.py's yield style (yield_v1).
+_REPROMPT_STAGES = ("reprompt-start", "reprompt-skipped", "reprompt-failed", "reprompt-end")
+_BARGE_STAGES = ("caps", "barge-cut", "barge-skipped",
+                 "yield-paused", "yield-resumed", "yield-committed", "yield-skipped")
+# GET /api/barge/events waits at most this long for an event (the shell asks again at once).
+_BARGE_EVENTS_MAX_WAIT_S = 10.0
 # The free-text exception, handled by not writing the text down. `err` carries a
 # JavaScript Error message from the endpointer's start/spawn/VAD failure paths,
 # which is the one string here that is authored by an engine rather than chosen
@@ -591,14 +604,66 @@ def start_warmup(tts, stt, *, session_active=None) -> Optional[threading.Thread]
     return thread
 
 
+def _barge_events(on_barge_stage):
+    """The event ring of the barge watcher behind ``on_barge_stage`` (its bound
+    on_page_stage), or an empty one of our own: with barge-in off there is never an event,
+    and GET /api/barge/events still answers (after its wait) rather than 404."""
+
+    from emori_adapter.hostapp.barge_in import BargeEvents  # noqa: PLC0415
+
+    ring = getattr(getattr(on_barge_stage, "__self__", None), "events", None)
+    return ring if isinstance(ring, BargeEvents) else BargeEvents()
+
+
+def _wire_barge_body(on_barge_stage, on_reprompt_stage) -> None:
+    """yield_v1: while the page holds a paused reply, the barge watcher freezes the reply's
+    moves through the driver (LiveDriver.on_barge_yield). Both objects stand behind the two
+    callbacks server.py already passes here -- the watcher's on_page_stage and the watchdog
+    ticker's on_reprompt_stage, whose ticker holds the driver -- so no core file changes.
+    Either one missing (barge-in off, no watchdog): no hook, nothing frozen."""
+
+    watcher = getattr(on_barge_stage, "__self__", None)
+    driver = getattr(getattr(on_reprompt_stage, "__self__", None), "driver", None)
+    set_body = getattr(watcher, "set_body", None)
+    hook = getattr(driver, "on_barge_yield", None)
+    if callable(set_body) and callable(hook):
+        set_body(hook)
+
+
+def _query_number(raw, default, kind):
+    """A query parameter as ``kind`` (int or float), finite, else ``default``."""
+
+    try:
+        value = kind(float(raw)) if kind is int else float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if isinstance(value, float) and value != value:     # NaN
+        return default
+    if value in (float("inf"), float("-inf")):
+        return default
+    return value
+
+
+def _settle(future) -> None:
+    if not future.done():
+        future.set_result(None)
+
+
 def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
           on_reprompt_stage=None, warm_busy=None, cache_only_reads=False,
           on_barge_stage=None) -> None:
     """Attach /api/tts, /api/stt, /api/stt/health to the app.
 
     ``on_barge_stage``: optional ``(stage, body)`` callable for the session page's
-    barge-in reports (``caps``, ``barge-cut``, ``barge-skipped``; hostapp/barge_in.py):
-    what the page says it can do, and what it did with a ``barge``.
+    barge-in reports (``caps``, ``barge-cut``, ``barge-skipped`` and yield_v1's
+    ``yield-paused``, ``yield-resumed``, ``yield-committed``, ``yield-skipped``;
+    hostapp/barge_in.py): what the page says it can do, and what it did with a ``barge``
+    or a pause. Its watcher's events are served to the kiosk at GET /api/barge/events
+    (loopback only; long-poll ``?after=<seq>&wait=<s>``, at most 10 s).
+
+    ``on_reprompt_stage``: optional ``(stage)`` callable for the spoken re-prompt's
+    lifecycle (``reprompt-start``, ``reprompt-end``, ``reprompt-skipped``,
+    ``reprompt-failed``).
 
     ``session_active``: optional zero-arg callable; while it returns True, /api/tts
     answers 409 (the roleplay session owns the speaker - see the interlock below).
@@ -726,13 +791,13 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
         # noise landing on an open microphone; skipped/failed means no voice is coming.
         stage = str(body.get("stage", ""))
         if (callable(on_reprompt_stage) and body.get("type") == "pokamind_emori_dbg"
-                and stage in ("reprompt-start", "reprompt-skipped", "reprompt-failed")):
+                and stage in _REPROMPT_STAGES):
             try:
                 on_reprompt_stage(stage)
             except Exception:  # noqa: BLE001 - telemetry must never 500 the kiosk
                 pass
         if (callable(on_barge_stage) and body.get("type") == "pokamind_emori_dbg"
-                and stage in ("caps", "barge-cut", "barge-skipped")):
+                and stage in _BARGE_STAGES):
             try:
                 on_barge_stage(stage, body)
             except Exception:  # noqa: BLE001 - telemetry must never 500 the kiosk
@@ -744,6 +809,49 @@ def mount(app, *, tts, stt, session_active=None, on_boot_progress=None,
         # Read the last n telemetry events (newest last). For live endpointer diagnosis.
         items = list(_dbg_ring)
         return {"count": len(items), "events": items[-max(1, min(n, 2000)):]}
+
+    # yield_v1 (hostapp/barge_in.py, EMORI_BARGE_STYLE=yield): the barge-in events for the
+    # /session shell, which forwards each one into the Pokamind frame (pages.py). Mounted
+    # here, beside the stages they answer, so no core file changes.
+    barge_events = _barge_events(on_barge_stage)
+    _wire_barge_body(on_barge_stage, on_reprompt_stage)
+
+    @app.get("/api/barge/events")
+    async def api_barge_events(request: Request):
+        """``?after=<seq>&wait=<s>`` -> ``{"seq": latest, "events": [...]}`` (BargeEvents).
+
+        Long-poll: at once when an event after ``after`` is kept, else when one is published,
+        else after ``wait`` seconds (at most 10) with no events. Loopback only: the kiosk's
+        own Chromium is the one reader, and the events say when the learner spoke. The wait
+        never holds the event loop: the publishing thread wakes this request through
+        call_soon_threadsafe, registered before the first look so nothing slips between.
+        """
+
+        from emori_adapter.hostapp.admin_api import _is_loopback  # noqa: PLC0415
+
+        if not _is_loopback(getattr(request.client, "host", None)):
+            return JSONResponse({"error": "local_only"}, status_code=403)
+        after = _query_number(request.query_params.get("after"), 0, int)
+        wait = min(max(_query_number(request.query_params.get("wait"), 0.0, float), 0.0),
+                   _BARGE_EVENTS_MAX_WAIT_S)
+        loop = asyncio.get_running_loop()
+        woke = loop.create_future()
+
+        def wake() -> None:
+            loop.call_soon_threadsafe(_settle, woke)
+
+        barge_events.add_waiter(wake)
+        try:
+            seq, events = barge_events.since(after)
+            if not events and wait > 0:
+                try:
+                    await asyncio.wait_for(woke, timeout=wait)
+                except asyncio.TimeoutError:
+                    pass
+                seq, events = barge_events.since(after)
+            return {"seq": seq, "events": events}
+        finally:
+            barge_events.remove_waiter(wake)
 
     @app.post("/api/stt")
     async def api_stt(request: Request, lang: str = "en", grammar: str = ""):

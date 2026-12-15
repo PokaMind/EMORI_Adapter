@@ -1186,6 +1186,37 @@ async function ttSync(rev){ if(rev===ttRev) return; ttRev=rev; if(!rev) return;
     ttRev=d.rev; if(d.patch&&Object.keys(d.patch).length){
       ttPatch=d.patch; ttAcked=false; ttTries=0; ttPush(d.patch);
       if(!over) status.textContent='tt overrides r'+d.rev; } }catch(e){} }
+// EMORI_BARGE_STYLE=yield (Pokamind kiosk tuning yield_v1): the hub pauses the reply the moment
+// the learner starts talking, then resumes it (a backchannel) or gives them the turn. Its events
+// come from a long-poll on the hub (GET /api/barge/events, loopback only), started once the
+// frame's caps report says it can pause (yield: 1), and go into the frame like tt_patch: DATA,
+// so explicit targetOrigins and never '*'. The first answer only syncs the cursor (nothing from
+// before this page is replayed); after that the cursor is each answer's seq, so a hub that
+// restarted (seq back to 0) is followed at once. An event more than 3 s old is dropped: the
+// frame resumes a pause on its own after 2.5 s.
+const YIELD_CMDS={pause:'yield_pause',resume:'yield_resume',commit:'yield_commit'};
+let bargePolling=false;
+// Read behind a guard, like isTtAck below: a hostile payload may throw on property access.
+function isYieldCaps(m){
+  try{ return !!m && m.stage==='caps' && m.yield===1; }catch(e){ return false; } }
+function yieldPush(ev){ if(!emoriFrame||!emoriFrame.contentWindow) return;
+  const cmd=YIELD_CMDS[ev&&ev.kind]; if(!cmd||!(Date.now()-ev.at_ms<=3000)) return;
+  const msg={type:'emori_cmd',cmd:cmd,seq:ev.seq,episode:ev.episode,onsetMs:ev.onset_ms,
+    atMs:ev.at_ms,speechMs:ev.speech_ms};
+  for(let i=0;i<TT_ORIGINS.length;i++){ try{ emoriFrame.contentWindow.postMessage(
+    msg,TT_ORIGINS[i]); }catch(e){} } }
+function bargeNap(ms){ return new Promise(r=>setTimeout(r,ms)); }
+async function bargePoll(){ if(bargePolling) return; bargePolling=true;
+  let cursor=-1, backoff=500;
+  while(!over){ const asked=Date.now();
+    try{ const r=await fetch('/api/barge/events?after='+Math.max(cursor,0)+'&wait='+(cursor<0?0:10));
+      if(!r.ok) throw r.status;
+      const d=await r.json(); const evs=(d&&Array.isArray(d.events))?d.events:[];
+      if(cursor>=0) for(let i=0;i<evs.length;i++){ try{ yieldPush(evs[i]); }catch(e){} }
+      cursor=(d&&typeof d.seq==='number')?d.seq:0; backoff=500;
+      // An empty answer that came back at once (no long-poll here): never a busy loop.
+      if(!evs.length&&Date.now()-asked<250) await bargeNap(250);
+    }catch(e){ await bargeNap(backoff); backoff=Math.min(backoff*2,5000); } } }
 if(sso){
   const f=document.createElement('iframe'); f.src=sso; emoriFrame=f;
   // A (re)navigated frame is a NEW document with no patch and no listener yet:
@@ -1261,6 +1292,8 @@ if(sso){
       // rules above -- the auth-failure intercept and the pokamind_* frame-alive prefix --
       // are untouched, and every other stage still relays and nothing else.
       if(isOpeningFirstPlay(d)) hushCover();
+      // yield_v1: a frame that can pause a reply gets the hub's barge-in events from now on.
+      if(isYieldCaps(d)) bargePoll();
       try{ fetch('/api/emori-debug',{method:'POST',
       headers:{'content-type':'application/json'},body:JSON.stringify(d)}); }catch(_e){} return; }
     if(typeof d.type==='string' && d.type.indexOf('pokamind_')===0){ if(!over) status.textContent='relayed '+d.type; relay(d);
