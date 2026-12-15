@@ -249,6 +249,48 @@ class MicSpeech:
             return None
         return got[0] >= self.min_frames
 
+    def speech_lead(self, t: float, *, before_s: float = 0.05, after_s: float = 0.4,
+                    max_back_s: float = 1.5, max_gap_s: float = 0.25,
+                    floor: Optional[float] = None,
+                    now: Optional[float] = None) -> Optional[float]:
+        """How long before the frames that confirmed a read at ``t`` this speech began.
+
+        The anchor is the first speech frame (``threshold`` or more) whose audio arrived from
+        ``t - before_s`` to ``t + after_s`` -- the window barge-in's verdict reads for that
+        read. From it the run is followed back through frames at ``floor`` or more (half the
+        threshold by default: the model's probability climbs over the first syllable, and a
+        voice the robot's own was masking reaches it only in part), across gaps of up to
+        ``max_gap_s``, never further than ``max_back_s`` before ``t``. Returns the seconds
+        between the run's first frame and the anchor (0.0 when nothing came before it), or
+        None when no frame in the window was speech or the detector is not running.
+
+        Barge-in's onset estimate (yield style): the chip's first near read of a person comes
+        about 0.03 s after they start when the robot is silent, but late when its voice masks
+        their first syllables; the detector's frames lag the chip by a steady ~0.2 s, so the
+        lead measured on its own clock moves that first read back by the same amount.
+        """
+
+        now = self._clock() if now is None else now
+        floor = self.threshold / 2.0 if floor is None else floor
+        with self._lock:
+            if not self._fresh(now):
+                return None
+            frames = list(self._frames)
+        anchor = next((i for i, (u, p) in enumerate(frames)
+                       if t - before_s <= u <= t + after_s and p >= self.threshold), None)
+        if anchor is None:
+            return None
+        first = anchor
+        for j in range(anchor - 1, -1, -1):
+            u, p = frames[j]
+            if u < t - max_back_s:
+                break
+            if p >= floor:
+                first = j
+            elif frames[first][0] - u > max_gap_s:
+                break
+        return round(max(0.0, frames[anchor][0] - frames[first][0]), 3)
+
     def _fresh(self, now: float) -> bool:
         return self._last_frame_at is not None and now - self._last_frame_at <= _STALE_S
 

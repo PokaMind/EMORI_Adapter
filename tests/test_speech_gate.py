@@ -337,3 +337,49 @@ def test_the_shipped_model_runs_and_calls_silence_not_speech():
     probs = [model.prob(FRAME) for _ in range(20)]
     assert max(probs) < 0.5
     assert model._state.shape == (2, 1, 128)
+
+
+# --- yield_v1 (2026-12-15): where did the speech begin? -------------------------------------
+
+def _frames_gate(probs, start=100.0, clock=None):
+    """A gate holding one frame per prob, 32 ms apart from ``start``; the clock just after."""
+
+    clock = clock or _Clock()
+    g, _ = _gate(list(probs), clock=clock)
+    for i in range(len(probs)):
+        g.feed_frame(FRAME, t=start + 0.032 * i)
+    clock.t = start + 0.032 * len(probs)
+    return g
+
+
+def test_speech_lead_follows_the_rising_frames_back_from_the_reads_own():
+    # A read at 100.2: its verdict window holds the first frame over the threshold (100.224);
+    # the probability climbed for three frames before it (>= half the threshold).
+    probs = [0.0] * 4 + [0.3, 0.35, 0.45] + [0.9, 0.9, 0.9]
+    g = _frames_gate(probs)
+    assert g.speech_lead(100.2) == pytest.approx(3 * 0.032)
+
+
+def test_speech_lead_crosses_short_gaps_but_not_long_ones():
+    # 0.7 s before the anchor: speech the robot's voice was masking (frames at 0.3), one
+    # 0.1 s hole in it -- followed back to its start; a 0.3 s hole would end the walk.
+    probs = [0.0] * 3 + [0.3, 0.3, 0.3, 0.0, 0.0, 0.0, 0.3, 0.3] + [0.9, 0.9]
+    g = _frames_gate(probs)
+    anchor_t = 100.0 + 0.032 * 11
+    assert g.speech_lead(anchor_t - 0.01) == pytest.approx(8 * 0.032)
+    long_gap = [0.0] * 3 + [0.3, 0.3] + [0.0] * 9 + [0.3] + [0.9, 0.9]
+    g2 = _frames_gate(long_gap)
+    assert g2.speech_lead(100.0 + 0.032 * 15 - 0.01) == pytest.approx(0.032)
+
+
+def test_speech_lead_is_bounded_and_fails_safe():
+    g = _frames_gate([0.3] * 60 + [0.9, 0.9])          # 1.9 s of climbing frames
+    t = 100.0 + 0.032 * 60 - 0.01
+    assert g.speech_lead(t) <= 1.5 + 0.05             # never further back than max_back_s
+    assert g.speech_lead(t, max_back_s=0.5) == pytest.approx(0.5, abs=0.04)
+    quiet = _frames_gate([0.0, 0.1, 0.2, 0.3])
+    assert quiet.speech_lead(100.05) is None          # nothing in the window was speech
+    late = _frames_gate([0.9, 0.9])
+    assert late.speech_lead(100.0) == 0.0             # the read's own frame: nothing before it
+    late._clock.t += 2.0                              # the capture stopped: no answer
+    assert late.speech_lead(100.0) is None
