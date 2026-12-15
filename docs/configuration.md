@@ -480,10 +480,12 @@ sound evidence (VAD activity / a rejected attempt); "seen" = a body in Pokamind'
 camera analysis within EMORI_TURN_BODY_WINDOW_S or a face on the robot node's own
 tracker within EMORI_TURN_FACE_WINDOW_S.
   re-prompt     at quiet >= REPROMPT_S (FIRST_REPROMPT_S on the session's first turn),
-                then every REPROMPT_EVERY_S, and a later one never sooner than
-                REPROMPT_EVERY_S after the last spoken one ended (the page's reprompt-end;
-                its reprompt-start + 4 s when no end comes): on 2026-12-15 a line that
-                started 5 s late was followed by the next 2.38 s after it ended.
+                then every REPROMPT_EVERY_S. A later one in the same quiet stretch also
+                waits REPROMPT_EVERY_S - 4 s (at least 3 s) after the last spoken one
+                ended (the page's reprompt-end; its reprompt-start + 4 s when no end
+                comes), and is skipped unless, taken as 4 s long, it would end 4 s before
+                the turn's own end: on 2026-12-15 a line that started 5 s late was
+                followed by the next 2.38 s after it ended.
                 MAX_REPROMPTS per quiet stretch and MAX_REPROMPTS_PER_TURN per turn. Sound
                 within SELF_NOISE_S after a re-prompt, while its spoken line plays (from its
                 start, at least 4 s) and 0.5 s after it, is the robot's own and refreshes
@@ -505,9 +507,8 @@ rest of the session (armed-but-never-listening, the AI's own turn, a wedged fram
 
 Shipped in `.env.example` as `EMORI_TURN_REPROMPT_S=12`, `EMORI_TURN_FIRST_REPROMPT_S=12`, `EMORI_TURN_REPROMPT_EVERY_S=10`, `EMORI_TURN_MAX_REPROMPTS=2`, `EMORI_TURN_MAX_REPROMPTS_PER_TURN=3`, `EMORI_TURN_CEILING_S=30`, `EMORI_TURN_FIRST_CEILING_S=30`, `EMORI_TURN_ABS_CEILING_S=90`, `EMORI_TURN_PRESENT_CEILING_S=180`, `EMORI_TURN_PRESENT_SILENCE_S=30`, `EMORI_TURN_PRESENT_QUIET_S=30`.
 Robot 1's values, the defaults since 2026-12-13 (the code defaults match): a silent
-learner gets a spoken check-in at about 12 s, a second one 10 s after the first has
-finished (at about 26 s when the line starts at once; none when it ran late enough to
-leave no room) and the end at about 30 s. The
+learner gets spoken check-ins at about 12 s and 22 s and the end at about 30 s; when the
+first line is not over within 4 s of falling due (a slow page), it is the only one. The
 installer rewrites the old shipped values (20, 15, 35, 50, 45, 10) on a robot's next
 deploy; any other value is an operator's and stays.
 
