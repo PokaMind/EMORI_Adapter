@@ -4,9 +4,12 @@ The k-th re-prompt of a quiet stretch is scheduled from the learner's last activ
 line that took seconds to start did not move the next one: on 2026-12-15 the first line
 started ~5 s after it was due and played 3.3 s, and the second followed 2.38 s after it
 ended. The page now reports the line's start and end (reprompt-start / reprompt-end,
-relayed to the watchdog through the WatchdogTicker); a later re-prompt also waits
-``reprompt_every_s`` after the last line ended, and the self-noise blank covers the line.
-The first re-prompt's timing never changes.
+relayed to the watchdog through the WatchdogTicker). A later re-prompt also waits
+``reprompt_every_s - 4 s`` (at least 3 s) after the last line ended, and is skipped when,
+taken as 4 s long, it could not end 4 s before the turn's own end; the self-noise blank
+covers the line. With robot 1's values a page that says its line at once keeps 12 / 22 /
+30 s, and a slow one gets one check-in instead of two back to back. The first re-prompt's
+timing never changes, nor does the first one after the learner was heard again.
 """
 
 from __future__ import annotations
@@ -36,12 +39,12 @@ def _wd(**kw) -> ConversationWatchdog:
     return wd
 
 
-def _run(wd, until: float, *, stages=(), present=False, step=0.1):
+def _run(wd, until: float, *, stages=(), present=False, step=0.1, phase=0.0):
     """Tick every ``step`` like the ticker (finer), relaying (t, stage) first; actions."""
     pending = sorted(stages)
     out = []
     for k in range(int(round(until / step)) + 1):
-        t = round(k * step, 3)
+        t = round(phase + k * step, 3)
         while pending and pending[0][0] <= t + 1e-9:
             at, stage = pending.pop(0)
             wd.on_reprompt_stage(stage, now=at)
@@ -74,46 +77,132 @@ def test_every_new_turn_starts_with_no_line_heard():
     assert wd.due(now=32.0) == "reprompt"          # 12 s into the new turn, as ever
 
 
+# --- robot 1's values ------------------------------------------------------------------
+
+# A page that says its line at once (the prefetched audio): 0.4 s to start, 3.3 s long.
+FAST = [(12.4, "reprompt-start"), (15.7, "reprompt-end"),
+        (22.4, "reprompt-start"), (25.7, "reprompt-end")]
+# 2026-12-15: the first line started 5 s after it was due and played 3.3 s.
+SLOW = [(17.0, "reprompt-start"), (20.3, "reprompt-end")]
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_a_fast_page_keeps_12_22_30(present):
+    end = (30.0, "force_end")
+    assert _run(_wd(), 31.0, present=present) == [(12.0, "reprompt"), (22.0, "reprompt"), end]
+    assert _run(_wd(), 31.0, stages=FAST, present=present) == [
+        (12.0, "reprompt"), (22.0, "reprompt"), end]
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_2026_12_15_a_slow_page_gets_one_check_in_not_two_back_to_back(present):
+    # Before this change the second came at 22 s, 1.7 s after the first line ended. Now it
+    # may not start before 20.3 + 6 = 26.3 s, and a 4 s line from then would end 0.3 s
+    # after the 30 s end: it is skipped, and the end comes as before.
+    actions = _run(_wd(), 31.0, stages=SLOW, present=present)
+    assert actions == [(12.0, "reprompt"), (30.0, "force_end")]
+    # With room before the end, the same second line comes 6 s after the first ended.
+    roomy = _run(_wd(**ROOMY), 40.0, stages=SLOW, present=present)
+    assert _times(roomy) == [12.0, 26.3]
+    assert _times(roomy)[1] - SLOW[-1][0] >= 6.0 - 1e-9
+
+
+@pytest.mark.parametrize("first_end, second", [(16.0, [22.0]), (16.5, [])])
+def test_a_later_reprompt_that_would_end_within_4_s_of_the_end_is_skipped(first_end, second):
+    # Heard out by 16.0 s: due at 22.0, a 4 s line ends at 26.0, exactly 4 s before 30.
+    # By 16.5 s: due at 22.5, ending 3.5 s before the end -- skipped, never said late.
+    stages = [(12.4, "reprompt-start"), (first_end, "reprompt-end")]
+    actions = _run(_wd(), 31.0, stages=stages, present=True)
+    assert _times(actions) == [12.0, *second]
+    assert actions[-1] == (30.0, "force_end")
+
+
+def _said(at: float, *, after: float, length: float = 3.3) -> list:
+    """The page's line for a re-prompt sent at ``at``: it starts ``after`` s later."""
+    return [(round(at + after, 3), "reprompt-start"),
+            (round(at + after + length, 3), "reprompt-end")]
+
+
+@pytest.mark.parametrize("phase", [0.3, 0.7, 0.99])
+def test_the_ticker_phase_never_costs_a_fast_page_its_second_check_in(phase):
+    # The real ticker looks once a second, at any phase: the first re-prompt goes out up
+    # to a second after it fell due, so its line ends up to a second later (16.7 s), and
+    # the room is still reckoned from 22 s.
+    first, second, end = (round(t + phase, 3) for t in (12.0, 22.0, 30.0))
+    stages = _said(first, after=0.4) + _said(second, after=0.4)
+    actions = _run(_wd(), 31.0, stages=stages, present=True, step=1.0, phase=phase)
+    assert actions == [(first, "reprompt"), (second, "reprompt"), (end, "force_end")]
+
+
+@pytest.mark.parametrize("phase", [0.0, 0.7])
+def test_the_ticker_phase_never_gives_a_slow_page_its_second_check_in(phase):
+    first, end = (round(t + phase, 3) for t in (12.0, 30.0))
+    stages = _said(first, after=5.0)                     # 2026-12-15: 5 s to start
+    actions = _run(_wd(), 31.0, stages=stages, present=True, step=1.0, phase=phase)
+    assert actions == [(first, "reprompt"), (end, "force_end")]
+
+
+def test_the_room_counts_whichever_end_comes_first():
+    # Nobody seen, a 29 s silence end: the 22 s line would end 3 s before it.
+    assert _times(_run(_wd(open_ceiling_s=29.0, first_ceiling_s=29.0), 30.0)) == [12.0]
+    # Seen, with no silence end while seen: only the 180 s cap, far away.
+    assert _times(_run(_wd(present_silence_s=0.0), 40.0, present=True)) == [12.0, 22.0]
+    # The unseen cap ends it first: 26 s from the turn's open leaves the 22 s line no room.
+    assert _times(_run(_wd(**{**ROOMY, "abs_ceiling_s": 26.0}), 27.0)) == [12.0]
+
+
+def test_the_first_reprompt_is_never_held_back_by_the_room():
+    # reprompt at 12 s, ending at 13 s: no room for a line, said anyway, as it always was.
+    assert _times(_run(_wd(open_ceiling_s=13.0, first_ceiling_s=13.0), 13.0)) == [12.0]
+
+
+def test_the_first_reprompt_after_the_learner_spoke_again_is_never_held_back_either():
+    # Activity starts a new quiet stretch, whose schedule starts afresh (test_watchdog,
+    # test_watchdog_reject_extension): its first is said 12 s in, 3 s before the end.
+    wd = _wd(open_ceiling_s=15.0, first_ceiling_s=15.0)
+    assert _times(_run(wd, 13.0)) == [12.0]
+    wd.on_activity(now=16.0)                       # past the 3 s blank
+    assert wd.due(now=27.9) is None
+    assert wd.due(now=28.0) == "reprompt"
+    assert wd.due(now=31.0) == "force_end"
+
+
 # --- the gap -------------------------------------------------------------------------
 
-def test_2026_12_15_the_second_reprompt_no_longer_lands_on_the_first():
-    # Without the page's stages (or before this change) the second came at 22 s, 1.7 s
-    # after a line that started at 17 s and ended at 20.3 s.
-    assert _times(_run(_wd(), 30.0)) == [12.0, 22.0]
-    timeline = [(17.0, "reprompt-start"), (20.3, "reprompt-end")]
-    actions = _run(_wd(), 31.0, stages=timeline, present=True)
-    # The next line may not come before 30.3 s, and the 30 s silence end comes first.
-    assert actions == [(12.0, "reprompt"), (30.0, "force_end")]
+@pytest.mark.parametrize("every_s, gap_s", [(10.0, 6.0), (12.0, 8.0), (6.0, 3.0), (2.0, 3.0)])
+def test_the_gap_is_every_s_less_a_line_and_never_under_3_s(every_s, gap_s):
+    assert _wd(reprompt_every_s=every_s)._prompt_gap_s() == gap_s
 
 
-def test_a_later_reprompt_waits_every_s_after_the_last_line_ended():
+def test_a_later_reprompt_waits_the_gap_after_the_last_line_ended():
     actions = _run(_wd(**ROOMY), 40.0,
-                   stages=[(12.4, "reprompt-start"), (15.7, "reprompt-end")])
-    assert _times(actions) == [12.0, 25.7]
+                   stages=[(13.0, "reprompt-start"), (17.0, "reprompt-end")])
+    assert _times(actions) == [12.0, 23.0]         # due at 22, heard out at 17 + 6 = 23
 
 
-def test_the_gap_is_reprompt_every_s_whatever_it_is_set_to():
+def test_the_gap_follows_reprompt_every_s_whatever_it_is_set_to():
     actions = _run(_wd(**{**ROOMY, "reprompt_every_s": 6.0}), 40.0,
-                   stages=[(12.2, "reprompt-start"), (14.0, "reprompt-end")])
-    assert _times(actions) == [12.0, 20.0]         # due at 12 + 6 = 18, heard out + 6 = 20
+                   stages=[(12.2, "reprompt-start"), (16.5, "reprompt-end")])
+    assert _times(actions) == [12.0, 19.5]         # due at 12 + 6 = 18, heard out + 3 = 19.5
 
 
 def test_with_no_end_the_start_plus_a_line_estimate_stands_in():
     est = ConversationWatchdog.PROMPT_PLAY_EST_S
     actions = _run(_wd(**ROOMY), 40.0, stages=[(13.0, "reprompt-start")])
-    assert _times(actions) == [12.0, round(13.0 + est + 10.0, 1)]
+    assert _times(actions) == [12.0, round(13.0 + est + 6.0, 1)]
 
 
 @pytest.mark.parametrize("stage", ["reprompt-spoken", "reprompt-end"])
 def test_the_older_pages_spoken_stage_also_ends_the_line(stage):
     actions = _run(_wd(**ROOMY), 40.0, stages=[(13.0, "reprompt-start"), (16.3, stage)])
-    assert _times(actions) == [12.0, 26.3]
+    assert _times(actions) == [12.0, 22.3]
 
 
 def test_a_line_that_failed_after_it_started_ended_there():
+    # Failed at 17.5 s: heard until then (not start + 4 = 17.0), so 17.5 + 6 = 23.5.
     actions = _run(_wd(**ROOMY), 40.0,
-                   stages=[(13.0, "reprompt-start"), (14.0, "reprompt-failed")])
-    assert _times(actions) == [12.0, 24.0]
+                   stages=[(13.0, "reprompt-start"), (17.5, "reprompt-failed")])
+    assert _times(actions) == [12.0, 23.5]
 
 
 @pytest.mark.parametrize("stage", ["reprompt-skipped", "reprompt-failed"])
