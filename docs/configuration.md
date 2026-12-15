@@ -1336,7 +1336,7 @@ on the same trigger, through the same gate, the hub has the page PAUSE the reply
 dipping it -- an event on GET /api/barge/events (loopback only), which the /session shell
 long-polls and relays to the frame as emori_cmd yield_pause; the page fades the reply to silence
 and holds it, so no word of it is lost. With the robot silent the chip hears the person cleanly
-(bench: ~90 % of their speech frames, against ~10 % at full voice), so the hub decides within
+(bench: ~90 % of their speech frames, against ~10-20 % at full voice), so the hub decides within
 about a second, reading on as in a reply: speech heard for YIELD_CONFIRM_S after the page
 reported the pause commits (yield_commit: the reply is over and the learner has the turn);
 YIELD_SILENCE_S with none resumes (yield_resume: the page plays the reply on from the
